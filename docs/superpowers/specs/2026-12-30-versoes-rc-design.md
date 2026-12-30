@@ -33,7 +33,9 @@ versão de teste chegue a quem roda `autopilot update`.
   (mantém o downgrade explícito).
 - Sem `--version`, a release continua vindo de `gh release view`, que devolve a
   "Latest" do GitHub e nunca uma pré-release. Quem garante isso é o
-  `--prerelease` da publicação.
+  `--prerelease` da publicação. Antes, o `update` também recusava uma tag com
+  sufixo; essa segunda barreira deixa de existir, e uma rc publicada à mão sem
+  `--prerelease` seria oferecida a todos.
 
 ### Versão
 
@@ -53,12 +55,17 @@ Enquanto só existirem releases rc, não há "Latest" e `autopilot update` sem
 
 - Unidade: ordem `0.1.0-rc.1 < 0.1.0-rc.2 < 0.1.0-rc.10 < 0.1.0`; `offers` de
   rc para estável (com e sem `--version`), sem downgrade implícito.
+- "Sem `--version` ignora pré-releases" se apoia no `gh release view`, sem
+  cobertura automatizada.
 - Integração existente (`tests/install.rs`) passa a exercitar `update` num
-  binário `0.1.0-rc.1`; acrescentar o caso `update --version v0.1.0-rc.2`, com
-  o `gh` falso respondendo a tag pedida. Os testes de unidade usam versões
+  binário `0.1.0-rc.1`; acrescentar o caso `update --version` de uma rc,
+  com uma versão que o pacote nunca terá (`v98.0.0-rc.2`) e o `gh` falso
+  respondendo a tag pedida. Os testes de unidade usam versões
   literais, para não dependerem da versão atual do pacote.
 - Os trechos de shell do workflow são executados localmente com tags certas e
-  erradas; o workflow em si só roda numa tag real.
+  erradas (`v0.1.0-rc.1` passa como pré-release; `v0.1.0-rc1` falha na
+  conferência; `v0.1.0`, com o `Cargo.toml` em `0.1.0`, passa como release
+  normal); o workflow em si só roda numa tag real.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
   e `tests/contract/run-all.sh`.
 

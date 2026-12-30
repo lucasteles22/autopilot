@@ -10,7 +10,8 @@ Baixe da release o binário do seu sistema e o arquivo `SHA256SUMS`:
 | Linux ARM64 | `autopilot-aarch64-unknown-linux-gnu` |
 | Windows x86_64 | `autopilot-x86_64-pc-windows-msvc.exe` |
 
-No macOS ou Linux, por exemplo:
+No macOS ou Linux, por exemplo (para uma versão de teste, passe a tag logo após
+`gh release download`):
 
 ```sh
 asset=autopilot-aarch64-apple-darwin

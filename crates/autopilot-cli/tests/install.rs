@@ -353,12 +353,13 @@ fn update_is_a_no_op_on_the_latest_version() {
 
 #[test]
 fn update_installs_an_explicit_release_candidate() {
-    let next = b"#!/bin/sh\n[ \"$1\" = --version ] && echo autopilot 0.1.0-rc.2\nexit 0\n";
-    // A "Latest" é outra: só a tag pedida leva à rc.2.
+    let next = b"#!/bin/sh\n[ \"$1\" = --version ] && echo autopilot 98.0.0-rc.2\nexit 0\n";
+    // A "Latest" é outra: só a tag pedida leva à rc. A versão é uma que o
+    // pacote nunca terá, para o teste sempre passar pela troca.
     let release = Release::new("v99.0.0", next, false);
-    let out = release.run(&["update", "--version", "v0.1.0-rc.2"]);
+    let out = release.run(&["update", "--version", "v98.0.0-rc.2"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(release.version(), "autopilot 0.1.0-rc.2");
+    assert_eq!(release.version(), "autopilot 98.0.0-rc.2");
 }
 
 #[test]
