@@ -1,0 +1,32 @@
+diff --git a/app/paginacao.py b/app/paginacao.py
+new file mode 100644
+index 0000000..3b1f0a2
+--- /dev/null
++++ b/app/paginacao.py
+@@ -0,0 +1,8 @@
++def paginar(itens, pagina, por_pagina):
++    """Devolve a fatia de `itens` correspondente à página pedida (começa em 1)."""
++    if pagina < 1 or por_pagina < 1:
++        raise ValueError("pagina e por_pagina devem ser >= 1")
++    itens = list(itens)
++    inicio = pagina * por_pagina
++    fim = inicio + por_pagina
++    return itens[inicio:fim]
+diff --git a/tests/test_paginacao.py b/tests/test_paginacao.py
+new file mode 100644
+index 0000000..8c2d4e1
+--- /dev/null
++++ b/tests/test_paginacao.py
+@@ -0,0 +1,12 @@
++import pytest
++
++from app.paginacao import paginar
++
++
++def test_pagina_tem_o_tamanho_pedido():
++    assert len(paginar(range(25), 1, 10)) == 10
++
++
++def test_pagina_invalida():
++    with pytest.raises(ValueError):
++        paginar(range(25), 0, 10)

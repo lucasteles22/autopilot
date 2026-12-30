@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/autopilot-core", "crates/autopilot-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+repository = "https://github.com/lucasteles22/autopilot"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+autopilot-core = { path = "crates/autopilot-core" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

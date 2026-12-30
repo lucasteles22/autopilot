@@ -1,0 +1,94 @@
+# Uso
+
+Execute dentro do projeto. O `origin` do GitHub define o repositório. No Claude
+Code use `/autopilot`, no Codex use `$autopilot`. No terminal, o equivalente é
+`autopilot run --provider claude` ou `--provider codex`.
+
+| Opções | Efeito |
+|---|---|
+| `--dry-run` | Simula a seleção sem criar estado, trava ou worktree. |
+| `--issue 31 --dry-run` | Confere a issue e mostra o PR que seria adotado. |
+| `--issue 31 --needs-review` | Processa uma issue e para antes do merge. |
+| `--issue 31` | Processa a issue ou adota o PR existente, até o merge. |
+| `--label bug --max 2` | Filtra uma fila nova e processa até duas issues. |
+| `--resume --max 2` | Retoma a fila congelada, até mais duas issues. |
+| `--issue 31 --resume` | Continua o estado individual da issue. |
+| `--issue 31 --retry-planning` | Só no Codex: refaz um planejamento bloqueado, no mesmo worktree. |
+| `--reset` | Arquiva o estado antigo e recomeça a seleção. |
+
+Issues com responsável ou com as labels `blocked`, `wontfix`, `question`, `epic`,
+`duplicate` e `needs-human` ficam fora da fila. `needs-human-review` impede o
+merge automático enquanto a label existir.
+
+Numa fila nova pelo terminal, consulte `--candidates` e envie as notas em JSON pela
+entrada padrão, como descreve o [guia das entradas](../refs/autopilot-entry.md).
+Os assistentes fazem isso sozinhos.
+
+## Quando algo para
+
+- **Issue bloqueada**: o motivo aparece no resumo e o worktree é preservado.
+  Inspecione os arquivos antes de limpar.
+- **Erro do laço** (rede, limite de uso, memória): a issue continua pendente.
+  Repita o comando com `--resume`.
+- **Três bloqueios seguidos** encerram a fila.
+
+| Código | Significado |
+|---|---|
+| 0 | terminou, com ou sem issues bloqueadas |
+| 2 | argumentos inválidos |
+| 3 | erro retomável do laço |
+| 65 | estado ilegível, ou fila pendente que pede `--resume` ou `--reset` |
+| 66 | não há estado para retomar |
+| 67 | estado de um schema incompatível |
+| 69 | não foi possível confirmar o dono da trava |
+| 75 | issue ou fila em uso por outra sessão |
+| 128+N | interrompido pelo sinal N |
+
+## Acompanhar
+
+`autopilot watch` mostra o andamento ao vivo e notifica PRs, revisões e fins de
+issue. `--once` imprime uma vez, `--no-notify` silencia. Os logs de cada fase ficam
+em `~/.claude/state/autopilot/logs`.
+
+## Estado e travas
+
+O estado fica em `~/.claude/state/autopilot`, também para o Codex. É isso que
+permite começar com um harness e retomar com o outro, e que impede os dois de
+trabalharem a mesma issue. A proteção vale para um computador. Comandos manuais e
+outras máquinas não participam dela.
+
+Uma trava de processo morto é retomada sozinha. Só force uma trava
+(`autopilot state unlock <dono/repo> issue-N --force`) se tiver certeza de que não
+há sessão viva.
+
+## Configuração
+
+| Variável | Padrão | Uso |
+|---|---|---|
+| `AUTOPILOT_DEV_MODEL` | `sonnet` | implementação e correção no Claude |
+| `AUTOPILOT_REVIEW_MODEL` | `opus` | revisão no Claude |
+| `AUTOPILOT_CRITIC_MODEL` | o da revisão | crítica de specs e planos no Claude |
+| `AUTOPILOT_CODEX_DEV_MODEL`, `_CRITIC_MODEL`, `_REVIEW_MODEL` | o da CLI | modelos no Codex |
+| `AUTOPILOT_PHASE_TIMEOUT` | `10800` | segundos por fase |
+| `AUTOPILOT_REVIEW_TIMEOUT` | `1800` | segundos por revisão |
+| `AUTOPILOT_MIN_FREE_MB` | `1500` | memória mínima para iniciar uma fase, `0` desliga |
+| `AUTOPILOT_PLUGINS_DEV` | `superpowers@claude-plugins-official` | plugins ligados na implementação (Claude) |
+| `AUTOPILOT_PLUGINS_REVIEW` | nenhum | plugins ligados na revisão (Claude) |
+| `AUTOPILOT_REFS` | embutidas | pasta com rubricas alternativas |
+| `AUTOPILOT_CLAUDE`, `AUTOPILOT_CODEX`, `AUTOPILOT_GH` | `claude`, `codex`, `gh` | executáveis |
+| `AUTOPILOT_STATE_DIR` | `~/.claude/state/autopilot` | estado, igual para todas as sessões |
+| `AUTOPILOT_HOME` | `~/.autopilot` | registro e backups do instalador |
+| `AUTOPILOT_REPO` | `lucasteles22/autopilot` | origem do `update` |
+
+As fases do Claude rodam sem servidores MCP e só com os plugins listados.
+
+## Windows
+
+O suporte é experimental. O código compila para Windows e a CI roda os testes
+unitários, mas o fluxo completo ainda não foi exercitado nesse sistema.
+
+- Use o instalador nativo do Claude Code. A versão do npm é um `.cmd`, que não
+  aceita prompts com várias linhas.
+- Os prompts das fases supõem ferramentas Unix, como as do Git Bash.
+- `autopilot watch` não envia notificações.
+- Os comandos `phase` e `state lock` avulsos precisam de `AUTOPILOT_OWNER_PID`.

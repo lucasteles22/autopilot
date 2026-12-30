@@ -1,0 +1,11 @@
+/target/
+/.superpowers/
+/.claude/settings.local.json
+/.claude/worktrees/
+.env
+.env.*
+!.env.example
+*.log
+*.log.*
+.DS_Store
+__pycache__/
