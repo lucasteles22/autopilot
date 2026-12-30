@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""CLI fixtures for a single, isolated, local Git repository."""
+import json
+import os
+import subprocess
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+root = Path(os.environ["FIXTURE"])
+published = root/"published"
+sha = published.read_text() if published.is_file() else os.environ["TEST_SHA"]
+url = "https://github.com/fixture/demo/pull/44"
+client = Path(sys.argv[0]).name
+issue = dict(number=31, title="Demo", body="Test", comments=[], state="OPEN", assignees=[], labels=[])
+pr = dict(url=url, body="Closes #31", state="OPEN", headRefName="issue-31-demo",
+          isDraft=(root/"draft").exists(), headRefOid=sha, isCrossRepository=False, mergeable="MERGEABLE",
+          statusCheckRollup=[dict(__typename="CheckRun", name="tests", conclusion="SUCCESS", status="COMPLETED")])
+if (root/"approved").exists():
+    pr["statusCheckRollup"].append(dict(__typename="StatusContext", context="autopilot/review", state="SUCCESS"))
+if (root/"merged").exists():
+    pr["state"] = "MERGED"
+    issue["state"] = "CLOSED"
+
+
+def event(name):
+    with (root/"events").open("a") as f:
+        print(name, file=f)
+
+
+if client == "git":
+    if args[0] == "push":
+        assert len(args) == 4 and args[1:3] == ["--", "origin"]
+        assert args[-1].endswith(":refs/heads/issue-31-demo")
+        approved_head = (root/"reviewed-head").read_text()
+        assert args[-1].startswith(approved_head+":")
+        published.write_text(approved_head)
+        event("push")
+        sys.exit(0)
+    if args[0] == "fetch":
+        if ":" in args[-1]:
+            os.execv(os.environ["REAL_GIT"], ["git", "update-ref", args[-1].split(":")[1], sha])
+        sys.exit(0)
+    os.execv(os.environ["REAL_GIT"], ["git"]+args)
+
+if client == "gh":
+    cmd = " ".join(args[:2])
+    if cmd == "auth status":
+        sys.exit(0)
+    elif cmd == "issue view":
+        print(json.dumps(issue))
+    elif cmd == "issue list":
+        print(json.dumps([issue, dict(issue, number=32, labels=[dict(name="needs-human")]),
+                          dict(issue, number=33, assignees=[dict(login="somebody")])]))
+    elif cmd == "pr list":
+        print(json.dumps([pr] if (root/"open").exists() else []))
+    elif cmd == "pr view":
+        if (root/"interrupt").exists() and args[-1] == "headRefOid,statusCheckRollup":
+            sys.exit(1)
+        print(json.dumps(pr))
+    elif cmd == "repo view":
+        print(json.dumps(dict(defaultBranchRef=dict(name="main"), squashMergeAllowed=True)))
+    elif cmd == "pr diff":
+        print("+ demo")
+    elif cmd == "pr merge":
+        assert args[-1] == sha and "--match-head-commit" in args and (root/"approved").exists()
+        (root/"merged").touch()
+        event("merge")
+    elif cmd == "pr create":
+        assert published.is_file() and "Closes #31" in sys.stdin.read()
+        if (root/"publication-interrupt").exists():
+            sys.exit(1)
+        (root/"open").touch()
+        event("deliver")
+        print(url)
+    elif cmd == "pr comment":
+        assert "--body-file" in args and "Aguarda" in sys.stdin.read()
+        event("ready")
+    elif args[0] == "api":
+        if "--input" not in args:
+            print("[]")
+        else:
+            data = json.load(sys.stdin)
+            if "/statuses/" in args[1]:
+                assert args[1].endswith(sha) and data["context"] == "autopilot/review"
+                if data["state"] == "success":
+                    (root/"approved").touch()
+            else:
+                assert data["commit_id"] == sha and data["event"] == "COMMENT"
+    else:
+        raise RuntimeError(args)
+    sys.exit(0)
+
+codex = client == "codex"
+prompt = sys.stdin.read() if codex else args[1]
+if codex:
+    assert "--ephemeral" in args and "--no-subagents" in args
+    assert "danger-full-access" not in args
+if prompt.startswith("ROUND:"):
+    if codex:
+        assert "read-only" in args and "### Achados" in prompt
+    revise = (root/"revise").exists()
+    verdict = "REVISE" if revise else "APPROVED"
+    event(verdict)
+    if not codex and not revise:
+        (root/"approved").touch()
+    result = dict(status="ok", sha=sha, verdict=verdict, blocking=int(revise), comments=[], replies=[],
+                  body=f"**Veredito: {verdict}**\n### Achados\ndemo\n### O que foi conferido\ndemo")
+    if (root/"wrong-sha").exists():
+        result["sha"] = "f"*40
+    answer = ("" if codex else "AUTOPILOT_RESULT: ")+json.dumps(result)
+elif prompt.startswith("MODE:"):
+    assert "read-only" in args
+    event("critic")
+    if (root/"reject").exists():
+        answer = "VERDICT: REJECT\n- Escopo: mudança maior que o pedido."
+    elif (root/"rewrite").exists() and "ROUND: 1/3" in prompt:
+        answer = "VERDICT: REVISE\n- Escopo: simplifique."
+    else:
+        answer = "VERDICT: APPROVED"
+elif codex and prompt.startswith("Compare as abordagens"):
+    assert "read-only" in args
+    event("scope")
+    if (root/"require-seed").exists():
+        assert "Tentativa anterior" in prompt and "Escopo:" in prompt
+    path = "architectural" if (root/"architectural").exists() else "bounded"
+    answer = json.dumps(dict(path=path, approach="Abordagem mínima", human_decision=None))
+elif codex and prompt.startswith("Produza"):
+    assert "read-only" in args
+    file = "plan" if "documento plan" in prompt else "spec"
+    event(file)
+    path = "architectural" if (root/"architectural").exists() else "bounded"
+    answer = f"PATH: {path}\n# {file}\nDocumento"
+    if file == "plan":
+        answer += "\n### Tarefa 1: Começo\nImplementar.\n### Tarefa 2: Fim\nCompletar."
+elif codex and prompt.startswith("Revise os commits locais"):
+    assert "read-only" in args
+    event("local-review")
+    cwd = args[args.index("--cd")+1]
+    head = subprocess.check_output([os.environ["REAL_GIT"], "-C", cwd, "rev-parse", "HEAD"], text=True).strip()
+    assert head in prompt
+    if (root/"reject-code").exists():
+        answer = "VERDICT: REJECT\n- Regressão: não publicar."
+    elif (root/"revise-code").exists():
+        (root/"revise-code").unlink()
+        answer = "VERDICT: REVISE\n- Regressão: corrija antes do PR."
+    else:
+        (root/"reviewed-head").write_text(head)
+        answer = "VERDICT: APPROVED"
+elif codex and "Instruções específicas da implementação local" in prompt:
+    assert "--approve-for-me" in args
+    event("implement")
+    if os.getenv("WAIT_AT_DELIVERY"):
+        import time
+        (root/"waiting").touch()
+        time.sleep(30)
+        sys.exit(1)
+    cwd = Path(args[args.index("--cd")+1])
+    with (cwd/"implementation.txt").open("a") as f:
+        print("demo", file=f)
+    subprocess.run([os.environ["REAL_GIT"], "add", "implementation.txt"], cwd=cwd, check=True)
+    subprocess.run([os.environ["REAL_GIT"], "commit", "-qm", "implement"], cwd=cwd, check=True)
+    answer = json.dumps(dict(status="ok", reason=None, summary="Mudança testada"))
+else:
+    if codex:
+        assert "--approve-for-me" in args
+    if os.getenv("WAIT_AT_DELIVERY"):
+        import time
+        (root/"waiting").touch()
+        time.sleep(30)
+        sys.exit(1)
+    fix = (root/"open").exists()
+    event("fix" if fix else "deliver")
+    if fix:
+        assert "--address-review" in prompt
+        if codex:
+            assert "Regras referenciadas para conflitos" in prompt
+            assert "Cap: 2 attempts" in prompt
+        (root/"revise").unlink(missing_ok=True)
+    (root/"open").touch()
+    answer = "AUTOPILOT_RESULT: "+json.dumps(dict(status="ok", pr=url, reason=None))
+if codex:
+    Path(args[args.index("--output-last-message")+1]).write_text(answer)
+    print(json.dumps(dict(type="turn.completed", usage=dict(input_tokens=50, output_tokens=4))))
+else:
+    print(json.dumps(dict(type="result", result=answer, total_cost_usd=1.5)))
