@@ -262,7 +262,7 @@ diverge dele, vale o registro.
 | Anedotas, números de issues e custos reais removidos de prompts e testes | Vinham de um projeto privado. As regras foram mantidas. |
 | Conjunto de avaliação do crítico não importado | São issues e diffs privados. |
 | Linux GNU x86_64 e ARM64, compilados com glibc 2.35 | Runner mais antigo disponível. musl fica para quando houver demanda. |
-| Windows x86_64 experimental | Só a compilação cruzada foi verificada. ARM64 fica para depois. |
+| Windows x86_64 experimental | A CI roda só os testes unitários. ARM64 fica para depois. |
 | Sem adaptadores nos repositórios antigos | Exigiria alterar os checkouts. A transição está em [migracao.md](../migracao.md). |
 
 Diferenças de comportamento aceitas: o tempo máximo encerra todo o grupo de
@@ -271,7 +271,9 @@ no Windows é a informada pelo sistema.
 
 ### Verificação
 
-Tudo em macOS ARM64, com HOME e estado temporários nos testes que escrevem.
+Em macOS ARM64, com HOME e estado temporários nos testes que escrevem. A CI repete
+as suítes de contrato e os testes em Rust no macOS e no Linux x86_64. No Windows,
+roda só os 17 testes unitários.
 
 - As suítes originais passam contra o binário: 731 asserções em shell e 14 testes
   de fluxo. A ordenação da fila virou teste em Rust. Duas asserções que extraíam
@@ -307,7 +309,7 @@ não têm dados de terceiros. Os commits usam o endereço `noreply` do GitHub.
 
 1. Confirmar a licença MIT.
 2. Fazer o piloto com `--needs-review`, um PR por harness, e só então trocar as
-   instalações atuais. O fluxo completo só rodou no macOS.
+   instalações atuais. Até aqui, GitHub e modelos foram simulados nos fluxos.
 3. Decidir sobre assinatura e notarização no macOS. Sem elas, o Gatekeeper
    bloqueia o que for baixado pelo navegador.
 4. Ativar o relato privado de vulnerabilidades, citado em `SECURITY.md`.
