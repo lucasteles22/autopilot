@@ -59,6 +59,9 @@ autopilot update --rollback    # volta ao binário anterior
 autopilot uninstall all
 ```
 
+`autopilot update` só oferece versões estáveis. Para uma versão de teste, informe
+a tag em `update --version` ou em `gh release download <tag>`.
+
 `uninstall` remove só os arquivos que o instalador gravou e que você não editou,
 e restaura os backups. Nenhum desses comandos toca em estado, logs, travas ou
 worktrees.

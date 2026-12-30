@@ -279,7 +279,8 @@ impl Release {
         sandbox.script(
             sandbox.root.join("bin/gh"),
             &format!(
-                "#!/bin/sh\ncase \"$2\" in\nview) echo '{{\"tagName\":\"{tag}\"}}' ;;\n\
+                "#!/bin/sh\ncase \"$2\" in\nview) case \"$3\" in --repo) t='{tag}' ;; *) t=\"$3\" ;; esac\n\
+                 echo \"{{\\\"tagName\\\":\\\"$t\\\"}}\" ;;\n\
                  download) while [ $# -gt 1 ]; do shift; done; cp '{}'/* \"$1\" ;;\nesac\n",
                 files.display()
             ),
@@ -348,6 +349,16 @@ fn update_refuses_bad_downloads() {
 fn update_is_a_no_op_on_the_latest_version() {
     let release = Release::new(concat!("v", env!("CARGO_PKG_VERSION")), b"", false);
     assert!(text(&release.run(&["update"]).stdout).contains("mais recente"));
+}
+
+#[test]
+fn update_installs_an_explicit_release_candidate() {
+    let next = b"#!/bin/sh\n[ \"$1\" = --version ] && echo autopilot 0.1.0-rc.2\nexit 0\n";
+    // A "Latest" é outra: só a tag pedida leva à rc.2.
+    let release = Release::new("v99.0.0", next, false);
+    let out = release.run(&["update", "--version", "v0.1.0-rc.2"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(release.version(), "autopilot 0.1.0-rc.2");
 }
 
 #[test]

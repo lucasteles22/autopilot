@@ -9,6 +9,7 @@ use autopilot_core::codex::unique;
 use autopilot_core::json::text;
 use autopilot_core::planning::hex;
 use autopilot_core::{assets, proc, Res, Stop};
+use semver::Version;
 use sha2::{Digest, Sha256};
 
 const REPOSITORY: &str = "lucasteles22/autopilot";
@@ -19,9 +20,14 @@ pub fn asset() -> String {
     format!("autopilot-{}{}", env!("AUTOPILOT_TARGET"), std::env::consts::EXE_SUFFIX)
 }
 
-fn version(tag: &str) -> Option<[u64; 3]> {
-    let mut parts = tag.trim_start_matches('v').splitn(3, '.').map(|p| p.parse().ok());
-    Some([parts.next()??, parts.next()??, parts.next()??])
+fn version(tag: &str) -> Option<Version> {
+    Version::parse(tag.trim_start_matches('v')).ok()
+}
+
+/// Há o que instalar? Só um `--version` explícito volta a uma versão anterior.
+fn offers(current: &Version, latest: &Version, explicit: bool) -> bool {
+    let order = latest.cmp_precedence(current);
+    order.is_gt() || (explicit && order.is_lt())
 }
 
 fn beside(exe: &Path, suffix: &str) -> PathBuf {
@@ -61,8 +67,8 @@ pub fn cli(args: &[String]) -> Res<i32> {
     let tag = text(&release, "tagName").to_string();
     let latest =
         version(&tag).ok_or_else(|| Stop::new(format!("Versão da release não reconhecida: {tag}")))?;
-    let current = version(assets::VERSION).expect("a versão do pacote é X.Y.Z");
-    if latest == current || (latest < current && wanted.is_none()) {
+    let current = version(assets::VERSION).expect("a versão do pacote é SemVer");
+    if !offers(&current, &latest, wanted.is_some()) {
         println!("autopilot {} já é a versão mais recente.", assets::VERSION);
         return Ok(0);
     }
@@ -181,6 +187,28 @@ mod tests {
         assert!(version("v0.10.0") > version("0.9.9"));
         assert_eq!(version("v1.2"), None);
         assert_eq!(version("latest"), None);
+    }
+
+    fn v(tag: &str) -> Version {
+        version(tag).unwrap()
+    }
+
+    #[test]
+    fn prereleases_follow_semver_precedence() {
+        let ordered = ["v0.1.0-rc.1", "v0.1.0-rc.2", "v0.1.0-rc.10", "v0.1.0"];
+        for pair in ordered.windows(2) {
+            assert!(offers(&v(pair[0]), &v(pair[1]), false), "{pair:?}");
+            assert!(!offers(&v(pair[1]), &v(pair[0]), false), "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_version_goes_back() {
+        assert!(offers(&v("0.1.0-rc.1"), &v("v0.1.0"), true));
+        assert!(offers(&v("0.1.0"), &v("v0.1.0-rc.2"), true));
+        assert!(!offers(&v("0.1.0"), &v("v0.1.0-rc.2"), false));
+        assert!(!offers(&v("0.1.0-rc.1"), &v("v0.1.0-rc.1"), true));
+        assert!(!offers(&v("0.1.0"), &v("v0.1.0+build.2"), true));
     }
 
     #[test]

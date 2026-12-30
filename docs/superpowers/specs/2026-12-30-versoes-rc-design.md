@@ -42,15 +42,21 @@ versão de teste chegue a quem roda `autopilot update`.
 
 ### Documentação
 
-Uma frase em `docs/instalacao.md`: versões de teste só são instaladas com
-`autopilot update --version vX.Y.Z-rc.N`.
+Uma frase em `docs/instalacao.md` (que também é usado nas notas da release):
+`autopilot update` só oferece versões estáveis; para uma versão de teste,
+informe a tag em `update --version` ou em `gh release download <tag>`.
+
+Enquanto só existirem releases rc, não há "Latest" e `autopilot update` sem
+`--version` termina com o erro do `gh`. É o esperado.
 
 ## Testes
 
 - Unidade: ordem `0.1.0-rc.1 < 0.1.0-rc.2 < 0.1.0-rc.10 < 0.1.0`; `offers` de
   rc para estável (com e sem `--version`), sem downgrade implícito.
 - Integração existente (`tests/install.rs`) passa a exercitar `update` num
-  binário `0.1.0-rc.1`; acrescentar o caso `update --version v0.1.0-rc.2`.
+  binário `0.1.0-rc.1`; acrescentar o caso `update --version v0.1.0-rc.2`, com
+  o `gh` falso respondendo a tag pedida. Os testes de unidade usam versões
+  literais, para não dependerem da versão atual do pacote.
 - Os trechos de shell do workflow são executados localmente com tags certas e
   erradas; o workflow em si só roda numa tag real.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
