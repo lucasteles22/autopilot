@@ -6,21 +6,28 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+/// Um teste por vez. Com testes em paralelo, o `fork` de um herda o executável que
+/// outro ainda está gravando, e no Linux executá-lo falha com ETXTBSY.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 struct Sandbox {
     root: PathBuf,
     codex: Option<PathBuf>,
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl Sandbox {
     fn new() -> Self {
+        let serial = SERIAL.lock().unwrap_or_else(|failed| failed.into_inner());
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name =
             format!("autopilot-install-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let root = std::env::temp_dir().join(name);
         fs::create_dir_all(root.join("home")).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
-        Self { root: fs::canonicalize(root).unwrap(), codex: None }
+        Self { root: fs::canonicalize(root).unwrap(), codex: None, _serial: serial }
     }
 
     fn home(&self, path: &str) -> PathBuf {
