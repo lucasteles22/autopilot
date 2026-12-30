@@ -14,7 +14,25 @@ env:
   RUST_VERSION: "1.101.0"
 
 jobs:
+  # Antes de qualquer build: o binário informa a versão do Cargo.toml, e o
+  # `update` espera que ela seja a da tag.
+  version:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Conferir a tag contra o Cargo.toml
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::A tag $GITHUB_REF_NAME não corresponde à versão $version do Cargo.toml; esperado v$version."
+            exit 1
+          fi
+
   ci:
+    needs: version
     uses: ./.github/workflows/ci.yml
 
   build:
@@ -80,6 +98,10 @@ jobs:
           test "$(ls | wc -l)" -eq 5
           sha256sum autopilot-* > SHA256SUMS
           cat SHA256SUMS
+          # Sufixo (-rc.1) é versão de teste: não vira "Latest" nem chega ao
+          # `autopilot update`. Os metadados de build (+...) não contam.
+          prerelease=
+          case "${GITHUB_REF_NAME%%+*}" in *-*) prerelease=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --generate-notes --notes-file ../docs/instalacao.md \
-            autopilot-* SHA256SUMS
+            ${prerelease:+"$prerelease"} autopilot-* SHA256SUMS

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/autopilot-core", "crates/autopilot-cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2021"
 rust-version = "1.82"
 repository = "https://github.com/lucasteles22/autopilot"
@@ -14,6 +14,7 @@ publish = false
 autopilot-core = { path = "crates/autopilot-core" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+semver = "1"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"

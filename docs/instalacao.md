@@ -10,7 +10,8 @@ Baixe da release o binário do seu sistema e o arquivo `SHA256SUMS`:
 | Linux ARM64 | `autopilot-aarch64-unknown-linux-gnu` |
 | Windows x86_64 | `autopilot-x86_64-pc-windows-msvc.exe` |
 
-No macOS ou Linux, por exemplo:
+No macOS ou Linux, por exemplo (para uma versão de teste, passe a tag logo após
+`gh release download`):
 
 ```sh
 asset=autopilot-aarch64-apple-darwin
@@ -58,6 +59,9 @@ autopilot update               # confere o SHA-256 antes de trocar o binário
 autopilot update --rollback    # volta ao binário anterior
 autopilot uninstall all
 ```
+
+`autopilot update` só oferece versões estáveis. Para uma versão de teste, informe
+a tag em `update --version` ou em `gh release download <tag>`.
 
 `uninstall` remove só os arquivos que o instalador gravou e que você não editou,
 e restaura os backups. Nenhum desses comandos toca em estado, logs, travas ou
