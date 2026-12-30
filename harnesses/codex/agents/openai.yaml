@@ -1,0 +1,6 @@
+interface:
+  display_name: "Autopilot"
+  short_description: "Processar issues com CI e revisão independente"
+  default_prompt: "Use $autopilot --dry-run para simular a fila do projeto."
+policy:
+  allow_implicit_invocation: false
