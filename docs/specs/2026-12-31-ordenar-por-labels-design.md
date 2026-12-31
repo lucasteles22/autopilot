@@ -30,8 +30,11 @@ sem pedir notas ao modelo. A mesma lista de candidatas dá sempre a mesma fila.
 - `priority` e `effort`: label → inteiro >= 1. Menor é mais prioritário / menor
   esforço. Várias labels podem ter o mesmo número. A comparação com as labels da
   issue ignora maiúsculas e minúsculas. Não há nomes de label padrão.
-- No modo `labels` os dois mapas são obrigatórios e não vazios.
-- JSON inválido, chave desconhecida, tipo errado, número < 1 ou labels que só
+- No modo `labels` os dois mapas são obrigatórios e não vazios. `--order labels`
+  sem o arquivo cai nesse caso: erro. Os mapas presentes são validados mesmo com
+  `order` omitido ou `"score"`. Números vão de 1 a 1000000.
+- Versione o arquivo: um worktree vinculado só o vê se ele estiver no commit.
+- JSON inválido, chave desconhecida, tipo errado, número fora da faixa ou labels que só
   diferem em caixa no mesmo mapa: erro que cita o arquivo (código 3). Nunca há
   queda silenciosa para `score`.
 - `--order labels|score` substitui o `order` do arquivo naquela execução. Com
@@ -78,11 +81,12 @@ guia, sem mudança própria. `docs/uso.md` documenta arquivo, flag e regras.
 
 ## Testes
 
-- Unitários: ordem, empate, ausente, conflito, sinônimos, caixa, configurações
-  inválidas, combinações de argumentos.
+- Unitários: ordem, empate, ausente, conflito (valores e `why`), sinônimos, caixa,
+  configurações inválidas, combinações de argumentos.
 - Integração (`test-workflow.py`, nos dois harnesses): `--candidates` e
   `--dry-run` sem stdin, fila real sem stdin, `--order score` mantém o fluxo atual,
-  `--resume` não relê a configuração.
+  `--resume` não relê a configuração; issue excluída fora da `queue` no modo
+  `labels`; campos do `--dry-run` para label ausente e em conflito.
 
 ## Fora do escopo
 
