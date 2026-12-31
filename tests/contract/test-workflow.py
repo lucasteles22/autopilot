@@ -154,6 +154,16 @@ class Workflow(unittest.TestCase):
         self.assertFalse((self.root/"prompts").exists())
         self.assertFalse((self.repo/".claude"/"worktrees").exists())
 
+    def test_codex_refusal_reports_the_kept_worktree(self):
+        (self.root/"revoke-after-deliver").touch()
+        self.invoke("codex", "--issue", "31", "--needs-review")
+        row = self.ledger()
+        self.assertEqual(row["status"], "blocked")
+        self.assertIn("maintainer", row["reason"])
+        self.assertEqual(Path(row["worktree"]).name.split("-")[:2], ["issue", "31"])
+        self.assertTrue(Path(row["worktree"]).is_dir())
+        self.assertEqual(self.trace()[-1], "deliver")  # a revisão não chamou o modelo
+
     def test_permission_failure_at_dispatch_keeps_the_queue(self):
         self.put("fail-after", "1")
         self.invoke("claude", data=self.SCORES, rc=3)

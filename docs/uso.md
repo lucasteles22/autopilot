@@ -52,6 +52,12 @@ depois de a fila congelar, a issue não iniciada é pulada e a iniciada fica
 ou edição, nada é processado: na montagem da fila a issue fica fora; no
 `--issue`, no despacho e nas fases é erro, e o que já está na fila continua lá.
 
+Um planejamento do Codex em andamento guarda a versão do contexto filtrado. Se
+havia comentário de terceiro na issue antes desta regra, ou se a permissão de
+quem comentou mudar, o `--resume` para com "O contexto da aprovação mudou".
+Preserve o que quiser do worktree e recomece com `--reset` (junto de `--issue N`
+no estado individual).
+
 Limite: nas fases em que o modelo tem shell, nada o impede de consultar o GitHub
 por conta própria (`gh api`). O uso manual de `/orchestrator` não aplica o filtro.
 

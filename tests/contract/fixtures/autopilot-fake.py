@@ -109,7 +109,9 @@ if client == "gh":
             if login not in PERMISSIONS:
                 print(f"gh: {login} is not a user (HTTP 404)", file=sys.stderr)
                 sys.exit(1)
-            role = "read" if calls > int(knob("revoke-after", "999")) else PERMISSIONS[login]
+            revoked = calls > int(knob("revoke-after", "999")) or (
+                (root/"revoke-after-deliver").exists() and "deliver" in knob("events"))
+            role = "read" if revoked else PERMISSIONS[login]
             print(json.dumps(dict(permission=role)))
         elif path.endswith("/events"):
             print(knob("events-issue.json", "[]"))

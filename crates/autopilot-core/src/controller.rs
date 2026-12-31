@@ -173,7 +173,7 @@ fn row(job: &Job, status: &str, reason: Option<String>, worktree: Value, manual:
 }
 
 /// Worktree da issue fora do checkout principal, pelo caminho ou pela branch.
-fn issue_worktree(issue: i64) -> Res<Option<String>> {
+pub(crate) fn issue_worktree(issue: i64) -> Res<Option<String>> {
     let listing = proc::git().args(["worktree", "list", "--porcelain"]).read()?;
     let pattern = Regex::new(&format!(r"/issue-{issue}(-|$)")).unwrap();
     let found = merge::worktrees(&listing).into_iter().skip(1).find(|(path, branch)| {

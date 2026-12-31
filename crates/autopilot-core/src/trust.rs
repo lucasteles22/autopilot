@@ -134,7 +134,7 @@ pub fn refusal(issue: i64, reason: &str) -> String {
 }
 
 fn plain_login(login: &str) -> bool {
-    Regex::new(r"^[A-Za-z0-9-]+$").unwrap().is_match(login)
+    Regex::new(r"^[A-Za-z0-9_-]+$").unwrap().is_match(login)
 }
 
 fn permission(ok: bool, stdout: &str, stderr: &str) -> Res<bool> {
@@ -246,6 +246,8 @@ mod tests {
     #[test]
     fn odd_logins_and_deleted_authors_have_no_access() {
         assert!(plain_login("maria-1"));
+        // Enterprise Managed Users: `nome_empresa`.
+        assert!(plain_login("maria_acme"));
         for bad in ["", "x[bot]", "../..", "a/b", "a b"] {
             assert!(!plain_login(bad), "{bad}");
         }
