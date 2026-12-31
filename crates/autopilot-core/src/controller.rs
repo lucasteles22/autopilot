@@ -9,12 +9,15 @@ use crate::json::{dumps, field, int, list, num, str_field, text, truthy};
 use crate::lock::Owner;
 use crate::planning::{retry_material, seed_retry};
 use crate::state::Store;
+use crate::trust::{self, Trust, Verdict};
 use crate::{ci, claude, codex, merge, platform, proc, Res, Stop};
 
 const EXCLUDED: [&str; 6] = ["blocked", "wontfix", "question", "epic", "duplicate", "needs-human"];
 const REVIEWS: i64 = 3;
 const FIXES: i64 = 5;
 const FAILURES: i64 = 3;
+/// O que `Trust::check` lê da issue.
+const TRUST_FIELDS: &str = "number,author,labels";
 
 const USAGE: &str = "uso: autopilot run --provider <claude|codex> [--issue N] [--max N] [--label X]
                      [--needs-review] [--dry-run] [--resume] [--reset]
@@ -128,7 +131,7 @@ fn excluded(issue: &Value) -> bool {
 }
 
 fn candidates(store: &Store, repo: &str, label: Option<&str>) -> Res<Vec<Value>> {
-    let fields = "number,title,body,labels,assignees";
+    let fields = "number,title,body,labels,assignees,author";
     let issues =
         proc::gh().args(["issue", "list", "--state", "open", "--limit", "200", "--json", fields]).json()?;
     let mut busy = local_issues()?;
@@ -141,7 +144,32 @@ fn candidates(store: &Store, repo: &str, label: Option<&str>) -> Res<Vec<Value>>
             && !busy.contains(&n)
             && !prs.iter().any(|pr| related(pr, n))
     };
-    Ok(issues.as_array().into_iter().flatten().filter(free).cloned().collect())
+    let trust = Trust::default();
+    let mut found = Vec::new();
+    for issue in issues.as_array().into_iter().flatten().filter(free) {
+        let reason = match trust.check(issue) {
+            Ok(Verdict::Trusted) => {
+                found.push(issue.clone());
+                continue;
+            }
+            Ok(Verdict::Untrusted(reason)) => reason,
+            Err(e) if e.interrupted() => return Err(e),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("#{} fora da fila: {reason}", issue["number"]);
+    }
+    Ok(found)
+}
+
+/// Linha do ledger de uma issue encerrada com o trabalho descrito em `job`.
+fn row(job: &Job, status: &str, reason: Option<String>, worktree: Value, manual: bool) -> Value {
+    let mut row = job.value();
+    row["status"] = json!(status);
+    row["reason"] = json!(reason);
+    row["fixes"] = json!(job.fixes);
+    row["worktree"] = worktree;
+    row["needs_review"] = json!(manual);
+    row
 }
 
 /// Ordena por ganho sobre esforço, depois menor esforço e menor número. As
@@ -288,8 +316,8 @@ impl Loop<'_> {
             };
             return codex::run(self.store, &step);
         }
-        let (pr, round) =
-            if job.step == "review" { (pr, job.round.to_string()) } else { ("", String::new()) };
+        let pr = if matches!(job.step.as_str(), "review" | "fix") { pr } else { "" };
+        let round = if job.step == "review" { job.round.to_string() } else { String::new() };
         claude::run(&job.issue.to_string(), &job.step, pr, &round)
     }
 
@@ -304,13 +332,7 @@ impl Loop<'_> {
     ) -> Res<Value> {
         let mut job = Job::new(issue, pending)?;
         let finish = |job: &Job, status: &str, reason: Option<String>, worktree: Value| {
-            let mut row = job.value();
-            row["status"] = json!(status);
-            row["reason"] = json!(reason);
-            row["fixes"] = json!(job.fixes);
-            row["worktree"] = worktree;
-            row["needs_review"] = json!(manual);
-            Ok(row)
+            Ok(row(job, status, reason, worktree, manual))
         };
         let end = |job: &Job, status: &str, reason: String| finish(job, status, Some(reason), Value::Null);
         if let Some(pr) = adopt {
@@ -451,6 +473,12 @@ impl Loop<'_> {
         let mut retry = None;
         let mut queue = match args.issue {
             Some(issue) => {
+                // Antes de tocar em PR, estado ou worktree.
+                if let Verdict::Untrusted(reason) =
+                    Trust::default().check(&view_issue(issue, TRUST_FIELDS)?)?
+                {
+                    return Err(Stop::new(trust::refusal(issue, &reason)));
+                }
                 *adopt = select_pr(self.repo, issue, args.retry_planning)?;
                 if args.retry_planning {
                     if adopt.is_some() {
@@ -536,28 +564,45 @@ impl Loop<'_> {
                 }
                 Err(e) => return Err(e),
             }
+            // Reconferida a cada despacho: a fila pode ter sido congelada há horas. Falha na
+            // consulta é erro retomável e mantém a issue na fila.
+            let verdict = Trust::default().check(&view_issue(issue, TRUST_FIELDS)?)?;
             let state = store.load(key)?;
             let head = &state["queue"][0];
             let manual = args.needs_review || truthy(&head["needs_review"]);
-            if pending.is_null() && adopt.is_none() {
-                if int(&state["current"]["n"]) == Some(issue) {
-                    adopt = select_pr(self.repo, issue, true)?;
-                } else if args.issue.is_none() {
-                    // Outra execução pode ter concluído esta issue após a fila congelar.
-                    let now = view_issue(issue, "state,labels,assignees")?;
-                    let taken = now["state"] != "OPEN"
-                        || excluded(&now)
-                        || local_issues()?.contains(&issue)
-                        || open_prs()?.iter().any(|pr| related(pr, issue));
-                    if taken {
-                        self.skip(issue, "Deixou de ser elegível.")?;
-                        continue;
+            let current = int(&state["current"]["n"]) == Some(issue);
+            let result = if let Verdict::Untrusted(reason) = verdict {
+                if args.issue.is_some() {
+                    return Err(Stop::new(trust::refusal(issue, &reason)));
+                }
+                if pending.is_null() && !current {
+                    self.skip(issue, &reason)?;
+                    continue;
+                }
+                // Trabalho iniciado fica de pé e registrado, sem passar por nenhum passo.
+                let job = Job::new(issue, &pending)?;
+                row(&job, "blocked", Some(reason), json!(merge::issue_worktree(issue)?), manual)
+            } else {
+                if pending.is_null() && adopt.is_none() {
+                    if current {
+                        adopt = select_pr(self.repo, issue, true)?;
+                    } else if args.issue.is_none() {
+                        // Outra execução pode ter concluído esta issue após a fila congelar.
+                        let now = view_issue(issue, "state,labels,assignees")?;
+                        let taken = now["state"] != "OPEN"
+                            || excluded(&now)
+                            || local_issues()?.contains(&issue)
+                            || open_prs()?.iter().any(|pr| related(pr, issue));
+                        if taken {
+                            self.skip(issue, "Deixou de ser elegível.")?;
+                            continue;
+                        }
                     }
                 }
-            }
-            let attempt = Some(text(head, "codex_attempt")).filter(|a| !a.is_empty());
-            let attempt = attempt.unwrap_or_else(|| text(&state, "started_at"));
-            let result = self.cycle(issue, &pending, adopt.take(), manual, attempt)?;
+                let attempt = Some(text(head, "codex_attempt")).filter(|a| !a.is_empty());
+                let attempt = attempt.unwrap_or_else(|| text(&state, "started_at"));
+                self.cycle(issue, &pending, adopt.take(), manual, attempt)?
+            };
             store.record(key, &dumps(&result))?;
             count += 1;
             if let Some(reason) = result["reason"].as_str().filter(|r| !r.is_empty()) {

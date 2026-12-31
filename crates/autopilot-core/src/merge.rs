@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::ci::{self, env_u64};
@@ -277,6 +278,20 @@ pub fn worktrees(porcelain: &str) -> Vec<(PathBuf, Option<&str>)> {
         .collect()
 }
 
+/// Worktree da issue fora do checkout principal, pelo caminho ou pela branch.
+pub(crate) fn issue_worktree(issue: i64) -> Res<Option<String>> {
+    let listing = proc::git().args(["worktree", "list", "--porcelain"]).read()?;
+    Ok(find_issue_worktree(&listing, issue).map(|path| path.display().to_string()))
+}
+
+fn find_issue_worktree(porcelain: &str, issue: i64) -> Option<PathBuf> {
+    let pattern = Regex::new(&format!(r"/issue-{issue}(-|$)")).unwrap();
+    let found = worktrees(porcelain).into_iter().skip(1).find(|(path, branch)| {
+        pattern.is_match(&path.to_string_lossy()) || branch.is_some_and(|b| pattern.is_match(b))
+    });
+    found.map(|(path, _)| path)
+}
+
 pub fn cli(args: &[String]) -> Res<i32> {
     let (Some(pr), Some(issue)) = (args.first(), args.get(1)) else {
         return Err(Stop::with(64, "uso: autopilot merge <pr-url-ou-número> <issue>"));
@@ -287,4 +302,20 @@ pub fn cli(args: &[String]) -> Res<i32> {
     let outcome = run(pr, issue)?;
     println!("{}", outcome.line);
     Ok(outcome.code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_worktree_matches_path_or_branch_and_skips_the_main_checkout() {
+        let main = "worktree /x/issue-7-demo\nbranch refs/heads/main\n";
+        assert_eq!(find_issue_worktree(main, 7), None);
+        let by_branch = format!("{main}\nworktree /x/wt\nbranch refs/heads/issue-7-x\n");
+        assert_eq!(find_issue_worktree(&by_branch, 7), Some(PathBuf::from("/x/wt")));
+        let by_path = format!("{main}\nworktree /x/issue-7\ndetached\n");
+        assert_eq!(find_issue_worktree(&by_path, 7), Some(PathBuf::from("/x/issue-7")));
+        assert_eq!(find_issue_worktree(&by_branch, 70), None);
+    }
 }
