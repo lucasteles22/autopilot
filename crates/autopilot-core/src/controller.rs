@@ -172,16 +172,6 @@ fn row(job: &Job, status: &str, reason: Option<String>, worktree: Value, manual:
     row
 }
 
-/// Worktree da issue fora do checkout principal, pelo caminho ou pela branch.
-pub(crate) fn issue_worktree(issue: i64) -> Res<Option<String>> {
-    let listing = proc::git().args(["worktree", "list", "--porcelain"]).read()?;
-    let pattern = Regex::new(&format!(r"/issue-{issue}(-|$)")).unwrap();
-    let found = merge::worktrees(&listing).into_iter().skip(1).find(|(path, branch)| {
-        pattern.is_match(&path.to_string_lossy()) || branch.is_some_and(|b| pattern.is_match(b))
-    });
-    Ok(found.map(|(path, _)| path.display().to_string()))
-}
-
 /// Ordena por ganho sobre esforço, depois menor esforço e menor número. As
 /// notas precisam cobrir exatamente os candidatos atuais.
 fn rank(issues: &[Value], scores: &Value) -> Res<Vec<Value>> {
@@ -591,7 +581,7 @@ impl Loop<'_> {
                 }
                 // Trabalho iniciado fica de pé e registrado, sem passar por nenhum passo.
                 let job = Job::new(issue, &pending)?;
-                row(&job, "blocked", Some(reason), json!(issue_worktree(issue)?), manual)
+                row(&job, "blocked", Some(reason), json!(merge::issue_worktree(issue)?), manual)
             } else {
                 if pending.is_null() && adopt.is_none() {
                     if current {

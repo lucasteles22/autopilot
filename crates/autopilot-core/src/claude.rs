@@ -13,7 +13,7 @@ use crate::ci::env_u64;
 use crate::json::{dumps, int, list, num, stream, text};
 use crate::lock::PhaseLock;
 use crate::state::{home, Store};
-use crate::{assets, github, mem, platform, proc, trust, Res, Stop};
+use crate::{assets, github, mem, merge, platform, proc, trust, Res, Stop};
 
 const USAGE: &str =
     "uso: autopilot phase <issue> deliver  |  autopilot phase <issue> fix [pr]  |  autopilot phase <issue> review <pr> <rodada>";
@@ -455,10 +455,7 @@ impl Phase<'_> {
     }
 
     fn worktree(&self) -> Option<String> {
-        let listing = proc::git().args(["worktree", "list", "--porcelain"]).output().ok()?;
-        let pattern = Regex::new(&format!(r"/issue-{}(-|$)", self.issue)).unwrap();
-        let mut paths = listing.stdout.lines().filter_map(|l| l.strip_prefix("worktree "));
-        paths.find(|p| pattern.is_match(p)).map(str::to_string)
+        merge::issue_worktree(self.issue.parse().ok()?).ok().flatten()
     }
 
     fn usage_limit(&self, cost: &Value) -> Stop {

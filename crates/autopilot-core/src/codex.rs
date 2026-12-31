@@ -16,7 +16,7 @@ use crate::planning::{
     Fail, Planning,
 };
 use crate::state::{write_atomic, Store};
-use crate::{assets, controller, mem, merge, proc, trust, Res, Stop};
+use crate::{assets, mem, merge, proc, trust, Res, Stop};
 
 fn model(role: &str) -> String {
     std::env::var(format!("AUTOPILOT_CODEX_{}_MODEL", role.to_uppercase())).unwrap_or_default()
@@ -521,7 +521,7 @@ pub fn run(store: &Store, step: &Step) -> Res<Value> {
         Ok(details) => details,
         Err(reason) => {
             let reason = trust::refusal(issue, &reason);
-            let worktree = controller::issue_worktree(issue)?;
+            let worktree = merge::issue_worktree(issue)?;
             add(&mut result, json!({"status": "blocked", "reason": reason, "worktree": worktree}));
             return Ok(result);
         }
