@@ -16,7 +16,7 @@ use crate::state::{home, Store};
 use crate::{assets, github, mem, platform, proc, trust, Res, Stop};
 
 const USAGE: &str =
-    "uso: autopilot phase <issue> <deliver|fix>  |  autopilot phase <issue> review <pr> <rodada>";
+    "uso: autopilot phase <issue> deliver  |  autopilot phase <issue> fix [pr]  |  autopilot phase <issue> review <pr> <rodada>";
 const REVIEW_DENIED: &str = "Edit,Write,NotebookEdit,Agent,Bash(git push:*),Bash(git commit:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(gh pr merge:*),Bash(gh issue view:*)";
 
 /// Resultado de uma fase. `Blocked` é propriedade da issue. Erros do laço são `Stop`.
@@ -77,7 +77,8 @@ pub fn run(issue: &str, name: &str, pr: &str, round: &str) -> Res<Value> {
     let url =
         |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b":/._-".contains(&b));
     let valid = match name {
-        "deliver" | "fix" => true,
+        "deliver" => true,
+        "fix" => pr.is_empty() || url(pr),
         "review" => url(pr) && digits(round),
         _ => false,
     };
@@ -173,14 +174,16 @@ impl Phase<'_> {
 
     /// O único PR aberto da issue, para o `fix` avulso, que não recebe a URL.
     fn open_pr(&self) -> Result<String, Halt> {
-        let fields = "url,headRefName,body";
+        let fields = "url,headRefName,body,isCrossRepository";
         let prs = proc::gh()
             .args(["pr", "list", "--state", "open", "--limit", "1000", "--json", fields])
             .json()
             .map_err(|e| self.unread(e))?;
         let number = self.number().as_i64().unwrap_or(0);
         let prs = prs.as_array().map(Vec::as_slice).unwrap_or_default();
-        let found: Vec<_> = prs.iter().filter(|pr| github::related(pr, number)).collect();
+        // PR de fork pode citar a issue sem ser a entrega dela.
+        let ours = |pr: &&Value| pr["isCrossRepository"] == false && github::related(pr, number);
+        let found: Vec<_> = prs.iter().filter(ours).collect();
         match found.as_slice() {
             [pr] => Ok(text(pr, "url").to_string()),
             _ => Err(Halt::Refused {

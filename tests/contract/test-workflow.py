@@ -78,6 +78,7 @@ class Workflow(unittest.TestCase):
                 else:
                     for s in seen:
                         self.assertIn("TRUSTED-issue", s["context"])
+                    self.assertTrue(any("--address-review" in s["prompt"] for s in seen))
                     later = [s for s in seen if s["prompt"].startswith("ROUND:") or "--address-review" in s["prompt"]]
                     self.assertTrue(later)
                     for s in later:

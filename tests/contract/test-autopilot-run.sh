@@ -40,7 +40,7 @@ gh_defaults() { # respostas confiáveis para qualquer issue; nenhuma fase chama 
   printf '%s\n' '{"number":1,"title":"T","body":"C","comments":[],"author":{"login":"maintainer"},"labels":[]}' > "$T/gh/issue_view"
   printf '%s\n' '{"permission":"write"}' > "$T/gh/api_repos%2F{owner}%2F{repo}%2Fcollaborators%2Fmaintainer%2Fpermission"
   printf '%s\n' '{"permission":"read"}' > "$T/gh/api_repos%2F{owner}%2F{repo}%2Fcollaborators%2Fintruder%2Fpermission"
-  printf '%s\n' '[{"url":"https://github.com/acme/widgets/pull/9","headRefName":"b","body":"#7 #32 #61 #88 #218 #363 #364 #612"}]' > "$T/gh/pr_list"
+  printf '%s\n' '[{"url":"https://github.com/acme/widgets/pull/9","headRefName":"b","body":"#7 #32 #61 #88 #218 #363 #364 #612","isCrossRepository":false}]' > "$T/gh/pr_list"
   for p in pulls%2F9%2Fcomments pulls%2F9%2Freviews issues%2F9%2Fcomments; do
     printf '[]\n' > "$T/gh/api_repos%2F{owner}%2F{repo}%2F$p"
   done
@@ -886,13 +886,33 @@ gh_fixture "https://github.com/acme/widgets/pull/9" abc123 7 "T" "C"
 printf '[]\n' > "$T/gh/pr_list"
 OUT="$("$R" 7 fix)"; RC=$?
 assert_rc "fix sem PR: bloqueia"   "$RC" 2
-printf '%s\n' '[{"url":"https://github.com/acme/widgets/pull/9","headRefName":"issue-7-a","body":""},{"url":"https://github.com/acme/widgets/pull/10","headRefName":"issue-7-b","body":""}]' > "$T/gh/pr_list"
+printf '%s\n' '[{"url":"https://github.com/acme/widgets/pull/9","headRefName":"issue-7-a","body":"","isCrossRepository":false},{"url":"https://github.com/acme/widgets/pull/10","headRefName":"issue-7-b","body":"","isCrossRepository":false}]' > "$T/gh/pr_list"
 OUT="$("$R" 7 fix)"; RC=$?
 assert_rc "fix com dois PRs: bloqueia" "$RC" 2
 assert_eq "fix sem PR único: sem modelo" "$([ -e "$T/argv" ] && echo sim || echo nao)" "nao"
+printf '%s\n' '[{"url":"https://github.com/acme/widgets/pull/10","headRefName":"issue-7-b","body":"","isCrossRepository":true}]' > "$T/gh/pr_list"
+OUT="$("$R" 7 fix)"; RC=$?
+assert_rc "fix só com PR de fork: bloqueia" "$RC" 2
+assert_eq "fix só com PR de fork: sem modelo" "$([ -e "$T/argv" ] && echo sim || echo nao)" "nao"
+printf '%s\n' '[{"url":"https://github.com/acme/widgets/pull/9","headRefName":"issue-7-a","body":"","isCrossRepository":false},{"url":"https://github.com/acme/widgets/pull/10","headRefName":"issue-7-b","body":"","isCrossRepository":true}]' > "$T/gh/pr_list"
+OUT="$(STUB_RESULT="$DEV_OK" "$R" 7 fix)"; RC=$?
+assert_rc "fix ignora PR de fork" "$RC" 0
+assert_contains "fix pede isCrossRepository" "$(cat "$T/gh/calls.log")" "url,headRefName,body,isCrossRepository"
+rm -f "$T/argv"
+OUT="$(STUB_RESULT="$DEV_OK" "$R" 7 fix 'um pr' 2>&1)"; RC=$?
+assert_rc "fix com PR inválido: rc 64" "$RC" 64
+assert_contains "uso: pr opcional no fix" "$OUT" "fix [pr]"
+assert_eq "fix com PR inválido: sem modelo" "$([ -e "$T/argv" ] && echo sim || echo nao)" "nao"
 gh_fixture "https://github.com/acme/widgets/pull/9" abc123 7 "T" "C"
 STUB_RESULT="$DEV_OK" "$R" 7 deliver >/dev/null 2>&1
 assert_contains "deliver nega gh issue view" "$(cat "$T/argv")" "--disallowedTools Bash(gh issue view:*)"
+# Sem nada a filtrar, a issue do contexto é number,title,body,comments, com os comentários intactos.
+ISSUE_RAW='{"number":7,"title":"T","body":"C","comments":[{"id":"c1","author":{"login":"maintainer"},"body":"oi","createdAt":"2026-01-01T00:00:00Z"}],"author":{"login":"maintainer"},"labels":[]}'
+printf '%s\n' "$ISSUE_RAW" > "$T/gh/issue_view_7"
+OUT="$(STUB_RESULT="$DEV_OK" "$R" 7 deliver)"
+assert_eq "contexto sem filtragem: issue intacta" \
+  "$(jq -c .issue "$(printf '%s' "$OUT" | jq -r .log).context.json")" \
+  "$(printf '%s' "$ISSUE_RAW" | jq -c 'del(.author, .labels)')"
 
 rm -rf "$T"
 finish
