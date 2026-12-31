@@ -13,6 +13,27 @@ sha = published.read_text() if published.is_file() else os.environ["TEST_SHA"]
 url = "https://github.com/fixture/demo/pull/44"
 client = Path(sys.argv[0]).name
 issue = dict(number=31, title="Demo", body="Test", comments=[], state="OPEN", assignees=[], labels=[])
+
+
+def knob(name, default=""):
+    return (root/name).read_text().strip() if (root/name).is_file() else default
+
+
+issue["author"] = dict(login=knob("author", "maintainer"))
+issue["labels"] = [dict(name=n) for n in json.loads(knob("labels", "[]"))]
+third = (root/"third-party").exists()
+
+
+def said(login, body, key):
+    return {key: dict(login=login), "body": body, "id": len(body), "path": "a", "line": 1}
+
+
+if third:
+    issue["comments"] = [said("intruder", "INJECTED-issue", "author"), said("maintainer", "TRUSTED-issue", "author")]
+threads = {part: [said("intruder", f"INJECTED-{part}", "user"), said("maintainer", f"TRUSTED-{part}", "user")]
+           for part in ("pulls/44/comments", "pulls/44/reviews", "issues/44/comments")} if third else {}
+PERMISSIONS = dict(maintainer="write", triager="read", intruder="read")
+
 pr = dict(url=url, body="Closes #31", state="OPEN", headRefName="issue-31-demo",
           isDraft=(root/"draft").exists(), headRefOid=sha, isCrossRepository=False, mergeable="MERGEABLE",
           statusCheckRollup=[dict(__typename="CheckRun", name="tests", conclusion="SUCCESS", status="COMPLETED")])
@@ -77,8 +98,25 @@ if client == "gh":
         assert "--body-file" in args and "Aguarda" in sys.stdin.read()
         event("ready")
     elif args[0] == "api":
-        if "--input" not in args:
-            print("[]")
+        path = args[1]
+        if "/collaborators/" in path:
+            login = path.split("/")[-2]
+            calls = int(knob("permission-calls", "0")) + 1
+            (root/"permission-calls").write_text(str(calls))
+            if calls > int(knob("fail-after", "999")):
+                print("gh: Server Error (HTTP 500)", file=sys.stderr)
+                sys.exit(1)
+            if login not in PERMISSIONS:
+                print(f"gh: {login} is not a user (HTTP 404)", file=sys.stderr)
+                sys.exit(1)
+            role = "read" if calls > int(knob("revoke-after", "999")) else PERMISSIONS[login]
+            print(json.dumps(dict(permission=role)))
+        elif path.endswith("/events"):
+            print(knob("events-issue.json", "[]"))
+        elif path == "graphql":
+            print(json.dumps(dict(data=dict(repository=dict(issue=dict(lastEditedAt=knob("edited") or None))))))
+        elif "--input" not in args:
+            print(json.dumps(next((v for k, v in threads.items() if path.endswith(k)), [])))
         else:
             data = json.load(sys.stdin)
             if "/statuses/" in args[1]:
@@ -96,6 +134,10 @@ prompt = sys.stdin.read() if codex else args[1]
 if codex:
     assert "--ephemeral" in args and "--no-subagents" in args
     assert "danger-full-access" not in args
+context = os.environ.get("AUTOPILOT_CONTEXT_FILE")
+with (root/"prompts").open("a") as f:
+    print(json.dumps(dict(client=client, prompt=prompt,
+                          context=Path(context).read_text() if context else None)), file=f)
 if prompt.startswith("ROUND:"):
     if codex:
         assert "read-only" in args and "### Achados" in prompt

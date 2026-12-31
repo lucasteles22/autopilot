@@ -288,8 +288,8 @@ impl Loop<'_> {
             };
             return codex::run(self.store, &step);
         }
-        let (pr, round) =
-            if job.step == "review" { (pr, job.round.to_string()) } else { ("", String::new()) };
+        let pr = if matches!(job.step.as_str(), "review" | "fix") { pr } else { "" };
+        let round = if job.step == "review" { job.round.to_string() } else { String::new() };
         claude::run(&job.issue.to_string(), &job.step, pr, &round)
     }
 

@@ -34,6 +34,7 @@ assert_not_contains "marcador sem risk"       "$P" '"risk"'
 O="$(cat "$ORCH")"
 assert_contains "orchestrator tem --address-review" "$O" "--address-review"
 assert_contains "orchestrator tem o Flow 4"         "$O" "Flow 4"
+assert_contains "orchestrator usa o contexto filtrado" "$O" "AUTOPILOT_CONTEXT_FILE"
 assert_contains "orchestrator responde 'corrigido em'" "$O" "corrigido em"
 assert_contains "orchestrator usa force-with-lease" "$O" "force-with-lease"
 assert_contains "orchestrator lê o log do CI falho" "$O" "--log-failed"

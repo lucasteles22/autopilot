@@ -56,6 +56,33 @@ class Workflow(unittest.TestCase):
         self.assertEqual(result.returncode, rc, result.stdout+result.stderr)
         return result.stdout
 
+    def prompts(self):
+        return [json.loads(line) for line in (self.root/"prompts").read_text().splitlines()]
+
+    def test_third_party_comments_never_reach_the_prompt(self):
+        for provider in ("claude", "codex"):
+            with self.subTest(provider):
+                self.setUp()
+                (self.root/"third-party").touch()
+                (self.root/"revise").touch()
+                self.invoke(provider, "--issue", "31", "--needs-review")
+                seen = self.prompts()
+                self.assertNotIn("INJECTED", json.dumps(seen))
+                if provider == "codex":
+                    self.assertIn("TRUSTED-issue", seen[0]["prompt"])
+                    review = next(s for s in seen if s["prompt"].startswith("ROUND:"))
+                    self.assertIn("TRUSTED-pulls/44/comments", review["prompt"])
+                    fix = next(s for s in seen if "Regras referenciadas para conflitos" in s["prompt"])
+                    self.assertIn("AUTOPILOT_CONTEXT_FILE=", fix["prompt"])
+                    self.assertIn("TRUSTED-pulls/44/reviews", fix["context"])
+                else:
+                    for s in seen:
+                        self.assertIn("TRUSTED-issue", s["context"])
+                    later = [s for s in seen if s["prompt"].startswith("ROUND:") or "--address-review" in s["prompt"]]
+                    self.assertTrue(later)
+                    for s in later:
+                        self.assertIn("TRUSTED-pulls/44/comments", s["context"])
+
     def test_simulation(self):
         for provider in ("claude", "codex"):
             self.assertEqual([x["number"] for x in json.loads(self.invoke(provider, "--candidates"))], [31])

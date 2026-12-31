@@ -6,7 +6,12 @@ phase_with_marker() (
   C="$(cd "$(dirname "$0")" && pwd)"
   mkdir "$T/gh"
   printf '{"headRefOid":"%s","url":"https://github.com/o/r/pull/1"}\n' "${3:-}" > "$T/gh/pr_view"
-  printf '{"title":"t","body":"b"}\n' > "$T/gh/issue_view"
+  printf '{"number":1,"title":"t","body":"b","comments":[],"author":{"login":"maintainer"},"labels":[]}\n' > "$T/gh/issue_view"
+  printf '{"permission":"write"}\n' > "$T/gh/api_repos%2F{owner}%2F{repo}%2Fcollaborators%2Fmaintainer%2Fpermission"
+  printf '[{"url":"https://github.com/o/r/pull/1","headRefName":"issue-1-a","body":""}]\n' > "$T/gh/pr_list"
+  for p in pulls%2F1%2Fcomments pulls%2F1%2Freviews issues%2F1%2Fcomments; do
+    printf '[]\n' > "$T/gh/api_repos%2F{owner}%2F{repo}%2F$p"
+  done
   export AUTOPILOT_STATE_DIR="$T/state" AUTOPILOT_USER_SETTINGS="$T/none" AUTOPILOT_MIN_FREE_MB=0 \
     AUTOPILOT_MEM_SAMPLE_S=0 AUTOPILOT_CLAUDE="$C/stub-claude.sh" AUTOPILOT_GH="$C/stub-gh.sh" \
     STUB_GH_DIR="$T/gh" STUB_RESULT="AUTOPILOT_RESULT: $2"

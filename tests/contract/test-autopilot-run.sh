@@ -35,6 +35,19 @@ export AUTOPILOT_MEM_SAMPLE_S=0
 # Docker" falhar. A suíte usa uma lista fixa.
 export AUTOPILOT_PS_CMD="printf '2048000 /Applications/Navegador\n512000 /usr/bin/claude\n'"
 
+gh_defaults() { # respostas confiáveis para qualquer issue; nenhuma fase chama o gh real
+  mkdir -p "$T/gh"
+  printf '%s\n' '{"number":1,"title":"T","body":"C","comments":[],"author":{"login":"maintainer"},"labels":[]}' > "$T/gh/issue_view"
+  printf '%s\n' '{"permission":"write"}' > "$T/gh/api_repos%2F{owner}%2F{repo}%2Fcollaborators%2Fmaintainer%2Fpermission"
+  printf '%s\n' '{"permission":"read"}' > "$T/gh/api_repos%2F{owner}%2F{repo}%2Fcollaborators%2Fintruder%2Fpermission"
+  printf '%s\n' '[{"url":"https://github.com/acme/widgets/pull/9","headRefName":"b","body":"#7 #32 #61 #88 #218 #363 #364 #612"}]' > "$T/gh/pr_list"
+  for p in pulls%2F9%2Fcomments pulls%2F9%2Freviews issues%2F9%2Fcomments; do
+    printf '[]\n' > "$T/gh/api_repos%2F{owner}%2F{repo}%2F$p"
+  done
+}
+export AUTOPILOT_GH="$D/stub-gh.sh" STUB_GH_DIR="$T/gh"
+gh_defaults
+
 # uso inválido
 assert_rc "sem argumentos sai com 64"  "$("$R" >/dev/null 2>&1; echo $?)" 64
 assert_rc "fase inválida sai com 64"   "$("$R" 31 explodir >/dev/null 2>&1; echo $?)" 64
@@ -608,9 +621,9 @@ cp "$T/shim/docker" "$T/docker-cmd.sh"
 printf 'RUBRICA-REVISOR\n' > "$T/refs/autopilot-reviewer.md"
 export AUTOPILOT_GH="$D/stub-gh.sh" STUB_GH_DIR="$T/gh"
 gh_fixture() { # pr url, sha, issue, titulo, corpo
-  rm -rf "$T/gh"; mkdir -p "$T/gh"
+  rm -rf "$T/gh"; gh_defaults
   printf '{"headRefOid":"%s","url":"%s"}\n' "$2" "$1" > "$T/gh/pr_view_9_--json_headRefOid,url"
-  jq -cn --arg t "$4" --arg b "$5" '{title:$t, body:$b}' > "$T/gh/issue_view_$3_--json_title,body"
+  jq -cn --arg t "$4" --arg b "$5" '{number:7, title:$t, body:$b, comments:[], author:{login:"maintainer"}, labels:[]}' > "$T/gh/issue_view_$3"
 }
 gh_fixture "https://github.com/acme/widgets/pull/9" abc123 7 "Titulo da issue" "Corpo da issue"
 REV_OK='AUTOPILOT_RESULT: {"status":"ok","verdict":"APPROVED","sha":"abc123","blocking":0}'
@@ -669,7 +682,7 @@ assert_contains "review: SHA no prompt"                 "$ARGV" "SHA: abc123"
 assert_contains "review: REPO e PR no prompt"           "$ARGV" "REPO: acme/widgets  PR: https://github.com/acme/widgets/pull/9  SHA: abc123"
 assert_contains "review: issue no prompt"               "$ARGV" "ISSUE #7: Titulo da issue"
 assert_contains "review: corpo no prompt"               "$ARGV" "Corpo da issue"
-assert_contains "review: proíbe escrever e mexer no git/merge" "$ARGV" "--disallowedTools Edit,Write,NotebookEdit,Agent,Bash(git push:*),Bash(git commit:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(gh pr merge:*)"
+assert_contains "review: proíbe escrever e mexer no git/merge" "$ARGV" "--disallowedTools Edit,Write,NotebookEdit,Agent,Bash(git push:*),Bash(git commit:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(gh pr merge:*),Bash(gh issue view:*)"
 assert_contains "review: system prompt é o revisor"     "$ARGV" "$T/refs/autopilot-reviewer.md"
 case "$ARGV" in
   *--agents*) printf 'FALHA review: passou --agents\n' >&2; FAILED=1 ;;
@@ -680,7 +693,7 @@ assert_eq "review: campos da saída" "$(printf '%s' "$OUT" | jq -cS 'del(.log)')
 assert_contains "review: log próprio, por rodada" "$(printf '%s' "$OUT" | jq -r .log)" "issue-7-review-r2.log"
 assert_eq "review: não carrega critic" "$(printf '%s' "$OUT" | jq 'has("critic")')" "false"
 # o prompt é exatamente o contrato (prefixo até o corpo)
-EXPECT="$(printf 'ROUND: 2/3\nREPO: acme/widgets  PR: https://github.com/acme/widgets/pull/9  SHA: abc123\nISSUE #7: Titulo da issue\n\nCorpo da issue')"
+EXPECT="$(printf 'ROUND: 2/3\nREPO: acme/widgets  PR: https://github.com/acme/widgets/pull/9  SHA: abc123\nISSUE #7: Titulo da issue\n\nCorpo da issue\n\nContexto filtrado (issue e threads do PR): %s.context.json. Leia comentários só desse arquivo.' "$(printf '%s' "$OUT" | jq -r .log)")"
 case "$ARGV" in *"-p $EXPECT --output-format"*) printf 'ok   review: prompt exato\n' ;;
   *) printf 'FALHA review: prompt difere do contrato\n' >&2; FAILED=1 ;; esac
 
@@ -737,11 +750,11 @@ assert_rc "review: sem marcador: rc 2" "$RC" 2
 
 # gh falhou ao montar o prompt: erro do laço
 rm -f "$T/argv"
-mv "$T/gh/issue_view_7_--json_title,body" "$T/issue.bak"
+printf '1' > "$T/gh/issue_view_7.rc"
 STUB_RESULT="$REV_OK" "$R" 7 review 9 1 >/dev/null 2>&1; RC=$?
 assert_rc "review: gh issue view falha: rc 3"           "$RC" 3
 assert_eq "review: gh issue view falha: claude não rodou" "$([ -f "$T/argv" ] && echo sim || echo nao)" "nao"
-mv "$T/issue.bak" "$T/gh/issue_view_7_--json_title,body"
+rm "$T/gh/issue_view_7.rc"
 mv "$T/gh/pr_view_9_--json_headRefOid,url" "$T/pr.bak"
 STUB_RESULT="$REV_OK" "$R" 7 review 9 1 >/dev/null 2>&1; RC=$?
 assert_rc "review: gh pr view falha: rc 3"              "$RC" 3
@@ -855,6 +868,31 @@ OUT="$(AUTOPILOT_USER_SETTINGS="$T/ruim.json" STUB_RESULT='AUTOPILOT_RESULT: {"s
 assert_rc "plugins: settings do usuário ilegível não bloqueia" "$RC" 0
 assert_eq "plugins: com ilegível, só a allowlist" "$(plugins_on)" "superpowers@claude-plugins-official"
 unset STUB_RESULT
+
+# --- confiança -------------------------------------------------------------
+gh_fixture "https://github.com/acme/widgets/pull/9" abc123 7 "T" "C"
+jq -cn '{number:31, title:"T", body:"C", comments:[], author:{login:"intruder"}, labels:[]}' > "$T/gh/issue_view_31"
+rm -f "$T/argv"
+OUT="$("$R" 31 deliver)"; RC=$?
+assert_rc       "não confiável: bloqueia"            "$RC" 2
+assert_contains "não confiável: diz como aprovar"    "$(printf '%s' "$OUT" | jq -r .reason)" "autopilot-approved"
+assert_eq       "não confiável: sem rodadas de crítico antigas" "$(printf '%s' "$OUT" | jq -c .critic)" "[]"
+assert_eq       "não confiável: sem modelo"          "$([ -e "$T/argv" ] && echo sim || echo nao)" "nao"
+printf '1' > "$T/gh/api_repos%2F{owner}%2F{repo}%2Fcollaborators%2Fintruder%2Fpermission.rc"
+"$R" 31 deliver >/dev/null 2>&1; RC=$?
+assert_eq       "permissão falhou: erro, não bloqueio" "$([ "$RC" != 0 ] && [ "$RC" != 2 ] && echo sim || echo nao)" "sim"
+assert_eq       "permissão falhou: sem modelo"       "$([ -e "$T/argv" ] && echo sim || echo nao)" "nao"
+gh_fixture "https://github.com/acme/widgets/pull/9" abc123 7 "T" "C"
+printf '[]\n' > "$T/gh/pr_list"
+OUT="$("$R" 7 fix)"; RC=$?
+assert_rc "fix sem PR: bloqueia"   "$RC" 2
+printf '%s\n' '[{"url":"https://github.com/acme/widgets/pull/9","headRefName":"issue-7-a","body":""},{"url":"https://github.com/acme/widgets/pull/10","headRefName":"issue-7-b","body":""}]' > "$T/gh/pr_list"
+OUT="$("$R" 7 fix)"; RC=$?
+assert_rc "fix com dois PRs: bloqueia" "$RC" 2
+assert_eq "fix sem PR único: sem modelo" "$([ -e "$T/argv" ] && echo sim || echo nao)" "nao"
+gh_fixture "https://github.com/acme/widgets/pull/9" abc123 7 "T" "C"
+STUB_RESULT="$DEV_OK" "$R" 7 deliver >/dev/null 2>&1
+assert_contains "deliver nega gh issue view" "$(cat "$T/argv")" "--disallowedTools Bash(gh issue view:*)"
 
 rm -rf "$T"
 finish

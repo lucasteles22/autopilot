@@ -10,18 +10,27 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::ci::env_u64;
-use crate::json::{int, list, num, stream, text};
+use crate::json::{dumps, int, list, num, stream, text};
 use crate::lock::PhaseLock;
 use crate::state::{home, Store};
-use crate::{assets, mem, platform, proc, Res, Stop};
+use crate::{assets, github, mem, platform, proc, trust, Res, Stop};
 
 const USAGE: &str =
     "uso: autopilot phase <issue> <deliver|fix>  |  autopilot phase <issue> review <pr> <rodada>";
-const REVIEW_DENIED: &str = "Edit,Write,NotebookEdit,Agent,Bash(git push:*),Bash(git commit:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(gh pr merge:*)";
+const REVIEW_DENIED: &str = "Edit,Write,NotebookEdit,Agent,Bash(git push:*),Bash(git commit:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(gh pr merge:*),Bash(gh issue view:*)";
 
 /// Resultado de uma fase. `Blocked` é propriedade da issue. Erros do laço são `Stop`.
 enum Halt {
-    Blocked { reason: String, cost: Value, worktree: Option<String> },
+    Blocked {
+        reason: String,
+        cost: Value,
+        worktree: Option<String>,
+    },
+    /// Bloqueio antes de chamar o modelo: o log em disco, se houver, é de outra fase.
+    Refused {
+        reason: String,
+        worktree: Option<String>,
+    },
     Stop(Stop),
 }
 
@@ -53,6 +62,13 @@ struct Phase<'a> {
     model: String,
     top: PathBuf,
     log: PathBuf,
+}
+
+/// O PR sob revisão.
+struct Target {
+    repo: String,
+    url: String,
+    sha: String,
 }
 
 /// Executa a fase e devolve a linha de resultado, com `status` ok ou blocked.
@@ -91,16 +107,9 @@ pub fn run(issue: &str, name: &str, pr: &str, round: &str) -> Res<Value> {
         Ok(line) => Ok(line),
         Err(Halt::Stop(stop)) => Err(stop),
         Err(Halt::Blocked { reason, cost, worktree }) => {
-            let mut line = json!({
-                "issue": phase.number(), "phase": name, "status": "blocked", "pr": null, "reason": reason,
-                "worktree": worktree, "model": phase.model, "cost_usd": cost, "log": phase.log_name(),
-            });
-            // O revisor não despacha crítico.
-            if name != "review" {
-                line["critic"] = critic_rounds(&read_log(&phase.log));
-            }
-            Ok(line)
+            Ok(phase.blocked_line(reason, cost, worktree, &read_log(&phase.log)))
         }
+        Err(Halt::Refused { reason, worktree }) => Ok(phase.blocked_line(reason, json!(0), worktree, "")),
     }
 }
 
@@ -132,18 +141,92 @@ impl Phase<'_> {
         ))
     }
 
+    fn blocked_line(&self, reason: String, cost: Value, worktree: Option<String>, raw: &str) -> Value {
+        let mut line = json!({
+            "issue": self.number(), "phase": self.name, "status": "blocked", "pr": null, "reason": reason,
+            "worktree": worktree, "model": self.model, "cost_usd": cost, "log": self.log_name(),
+        });
+        // O revisor não despacha crítico.
+        if self.name != "review" {
+            line["critic"] = critic_rounds(raw);
+        }
+        line
+    }
+
+    /// Falha ao consultar o GitHub é erro do laço. Interrupção mantém o código.
+    fn unread(&self, stop: Stop) -> Stop {
+        if stop.interrupted() {
+            return stop;
+        }
+        self.loop_error(&format!("não consegui montar o contexto da fase: {stop}"), "")
+    }
+
+    /// A issue filtrada, ou a recusa. Nada de terceiros chega ao modelo.
+    fn issue_context(&self) -> Result<Value, Halt> {
+        let number: i64 =
+            self.issue.parse().map_err(|_| Stop::with(64, format!("Issue inválida: {}", self.issue)))?;
+        trust::issue_context(number).map_err(|e| self.unread(e))?.map_err(|reason| Halt::Refused {
+            reason: trust::refusal(number, &reason),
+            worktree: self.worktree(),
+        })
+    }
+
+    /// O único PR aberto da issue, para o `fix` avulso, que não recebe a URL.
+    fn open_pr(&self) -> Result<String, Halt> {
+        let fields = "url,headRefName,body";
+        let prs = proc::gh()
+            .args(["pr", "list", "--state", "open", "--limit", "1000", "--json", fields])
+            .json()
+            .map_err(|e| self.unread(e))?;
+        let number = self.number().as_i64().unwrap_or(0);
+        let prs = prs.as_array().map(Vec::as_slice).unwrap_or_default();
+        let found: Vec<_> = prs.iter().filter(|pr| github::related(pr, number)).collect();
+        match found.as_slice() {
+            [pr] => Ok(text(pr, "url").to_string()),
+            _ => Err(Halt::Refused {
+                reason: format!(
+                    "a fase fix precisa de exatamente um PR aberto da #{number}, e há {}",
+                    found.len()
+                ),
+                worktree: self.worktree(),
+            }),
+        }
+    }
+
+    /// Grava o contexto filtrado ao lado do log e devolve o caminho.
+    fn write_context(&self, issue: &Value, pr: Option<&str>) -> Res<PathBuf> {
+        let pr = match pr {
+            Some(url) => trust::pr_context(url).map_err(|e| self.unread(e))?,
+            None => Value::Null,
+        };
+        let path = beside(&self.log, ".context.json");
+        fs::write(&path, dumps(&json!({"issue": issue, "pr": pr})))?;
+        Ok(path)
+    }
+
     fn execute(&self) -> Result<Value, Halt> {
         let zero = json!(0);
         let review = self.name == "review";
         let agents = if review { None } else { Some(self.critic_agent()?) };
+        // A rubrica é conferida antes de consultar o GitHub.
+        if review {
+            self.system_prompt()?;
+        }
+        let issue = self.issue_context()?;
         let mut sha = String::new();
-        let prompt = match self.name {
-            "deliver" => format!("/orchestrator {}", self.issue),
-            "fix" => format!("/orchestrator {} --address-review", self.issue),
+        let (prompt, context) = match self.name {
+            "deliver" => (format!("/orchestrator {}", self.issue), self.write_context(&issue, None)?),
+            "fix" => {
+                let url = if self.pr.is_empty() { self.open_pr()? } else { self.pr.to_string() };
+                let context = self.write_context(&issue, Some(&url))?;
+                (format!("/orchestrator {} --address-review", self.issue), context)
+            }
             _ => {
-                let (prompt, head) = self.review_prompt()?;
-                sha = head;
-                prompt
+                let target = self.review_target()?;
+                let context = self.write_context(&issue, Some(&target.url))?;
+                let prompt = self.review_prompt(&target, &issue, &context);
+                sha = target.sha;
+                (prompt, context)
             }
         };
         let system = self.system_prompt()?;
@@ -157,7 +240,8 @@ impl Phase<'_> {
             .args(["--strict-mcp-config", "--append-system-prompt-file"])
             .arg(&system);
         run = match &agents {
-            Some(agents) => run.args(["--agents", agents]),
+            // A issue vem do arquivo de contexto, já sem comentários de terceiros.
+            Some(agents) => run.args(["--disallowedTools", "Bash(gh issue view:*)", "--agents", agents]),
             // O revisor só lê: sem escrita, subagente ou git/gh que publique.
             None => run.args(["--disallowedTools", REVIEW_DENIED]),
         };
@@ -171,6 +255,7 @@ impl Phase<'_> {
         // meio de uma crítica. Quem limita o tempo é `limit`.
         let out = run
             .env("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0")
+            .env("AUTOPILOT_CONTEXT_FILE", &context.display().to_string())
             .timeout(limit)
             .log(File::create(&self.log)?, File::create(beside(&self.log, ".err"))?)
             .output();
@@ -270,22 +355,16 @@ impl Phase<'_> {
         Ok(path)
     }
 
-    /// Tudo que o revisor precisa para não perguntar nada, e o SHA a revisar.
-    fn review_prompt(&self) -> Res<(String, String)> {
-        // A rubrica é conferida antes de consultar o GitHub.
-        self.system_prompt()?;
+    /// PR, repositório e SHA a revisar.
+    fn review_target(&self) -> Res<Target> {
         let fail =
             |why: String| self.loop_error(&format!("não consegui montar o prompt da revisão: {why}"), "");
-        let view = |kind: &str, id: &str, fields: &str| -> Res<Value> {
-            let out = proc::gh().args([kind, "view", id, "--json", fields]).output()?;
-            if !out.ok() {
-                return Err(fail(format!("gh {kind} view {id} falhou")));
-            }
-            serde_json::from_str(&out.stdout)
-                .map_err(|_| fail(format!("resposta de gh {kind} view ilegível")))
-        };
-        let pr = view("pr", self.pr, "headRefOid,url")?;
-        let issue = view("issue", self.issue, "title,body")?;
+        let out = proc::gh().args(["pr", "view", self.pr, "--json", "headRefOid,url"]).output()?;
+        if !out.ok() {
+            return Err(fail(format!("gh pr view {} falhou", self.pr)));
+        }
+        let pr: Value =
+            serde_json::from_str(&out.stdout).map_err(|_| fail("resposta de gh pr view ilegível".into()))?;
         let sha = text(&pr, "headRefOid").to_string();
         if sha.is_empty() {
             return Err(fail(format!("gh pr view {} não trouxe headRefOid", self.pr)));
@@ -297,13 +376,21 @@ impl Phase<'_> {
             .find_map(|u| pattern.captures(u).map(|c| c[1].to_string()))
             .ok_or_else(|| fail(format!("não consegui extrair owner/repo da URL do PR ({url})")))?;
         let url = if url.starts_with("https://github.com/") { url } else { self.pr };
-        let title = neutralize_dry_run(text(&issue, "title"));
-        let body = neutralize_dry_run(text(&issue, "body"));
-        let prompt = format!(
-            "ROUND: {}/3\nREPO: {repo}  PR: {url}  SHA: {sha}\nISSUE #{}: {title}\n\n{body}",
-            self.round, self.issue
-        );
-        Ok((prompt, sha))
+        Ok(Target { repo, url: url.to_string(), sha })
+    }
+
+    /// Tudo que o revisor precisa para não perguntar nada.
+    fn review_prompt(&self, target: &Target, issue: &Value, context: &Path) -> String {
+        let title = neutralize_dry_run(text(issue, "title"));
+        let body = neutralize_dry_run(text(issue, "body"));
+        let Target { repo, url, sha } = target;
+        format!(
+            "ROUND: {}/3\nREPO: {repo}  PR: {url}  SHA: {sha}\nISSUE #{}: {title}\n\n{body}\n\n\
+             Contexto filtrado (issue e threads do PR): {}. Leia comentários só desse arquivo.",
+            self.round,
+            self.issue,
+            context.display()
+        )
     }
 
     /// Pouca memória é erro do laço. Um bloqueio drenaria a fila por algo que
