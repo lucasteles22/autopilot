@@ -5,7 +5,7 @@ members = ["crates/autopilot-core", "crates/autopilot-cli"]
 [workspace.package]
 version = "0.1.0-rc.1"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 repository = "https://github.com/lucasteles22/autopilot"
 license = "MIT"
 publish = false
