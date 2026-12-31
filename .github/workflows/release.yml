@@ -31,17 +31,20 @@ jobs:
             exit 1
           fi
 
+  # macOS fica fora do release: os runners macOS do GitHub estão com fila
+  # longa e cancelam os jobs sem executar. Quem quiser o binário de macOS
+  # compila a partir do código (docs/instalacao.md).
   ci:
     needs: version
     uses: ./.github/workflows/ci.yml
+    with:
+      oses: '["ubuntu-22.04","windows-2025"]'
 
   build:
     needs: ci
     strategy:
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: x86_64-apple-darwin, os: macos-15-intel }
           # A glibc do runner é a mínima exigida do usuário.
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
@@ -95,7 +98,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          test "$(ls | wc -l)" -eq 5
+          test "$(ls | wc -l)" -eq 3
           sha256sum autopilot-* > SHA256SUMS
           cat SHA256SUMS
           # Sufixo (-rc.1) é versão de teste: não vira "Latest" nem chega ao

@@ -22,13 +22,15 @@ Depois, dentro do projeto, use `/autopilot --dry-run` no Claude Code ou
 - [`gh`](https://cli.github.com) autenticado
 - Claude Code ou Codex
 
-Rust, Python e jq não são necessários para usar o binário.
+Rust, Python e jq não são necessários para usar o binário de Linux ou Windows.
+No macOS, compilar exige Rust 1.85 ou mais novo, além das Xcode Command Line
+Tools: veja [instalação](docs/instalacao.md#macos-compilar-a-partir-do-código).
 
 | Sistema | Arquitetura | Situação |
 |---|---|---|
-| macOS | Apple Silicon e Intel | suportado |
-| Linux (glibc 2.35 ou mais nova) | x86_64 e ARM64 | suportado |
-| Windows | x86_64 | experimental, veja as [limitações](docs/uso.md#windows) |
+| macOS | Apple Silicon e Intel | suportado, compilado a partir do código (Rust 1.85+) |
+| Linux (glibc 2.35 ou mais nova) | x86_64 e ARM64 | suportado, binário na release |
+| Windows | x86_64 | experimental, binário na release, veja as [limitações](docs/uso.md#windows) |
 
 ## Documentação
 

@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      oses:
+        description: "Sistemas dos testes, como JSON. Padrão: os três."
+        type: string
+        default: '["macos-15","ubuntu-22.04","windows-2025"]'
 
 permissions:
   contents: read
@@ -28,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-22.04, windows-2025]
+        os: ${{ fromJSON(inputs.oses || '["macos-15","ubuntu-22.04","windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
