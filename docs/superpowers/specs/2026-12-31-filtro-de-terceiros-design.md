@@ -73,7 +73,9 @@ Vale o mesmo critério de permissão para todo comentário, mesmo em issue confi
   `orchestrator.md` (passo 1 do Flow 1 e passos do Flow 4 que leem o PR) e
   `autopilot-reviewer.md` passam a dizer: com a variável, leia issue, reviews e
   comentários **só** desse arquivo; os comandos `gh` que leem issue, reviews e
-  comentários valem apenas sem ela (os de checks, logs e estado do PR continuam) (uso manual). Assim não há instruções opostas em nenhum harness.
+  comentários valem apenas sem ela (os de checks, logs e estado do PR continuam) (uso manual). A mesma regra está em
+  `autopilot-policy.md`, porque a cópia instalada do `orchestrator.md` pode estar
+  desatualizada. Assim não há instruções opostas em nenhum harness.
 - **Codex**: planejamento, implementação e revisão recebem o contexto filtrado no
   prompt, como hoje (a revisão sem as chamadas `gh api` atuais). A correção, que
   reaproveita o Flow 4, recebe também a variável, e o prompt cita o caminho do
@@ -84,7 +86,7 @@ Vale o mesmo critério de permissão para todo comentário, mesmo em issue confi
   `in_reply_to_id`, `pull_request_review_id`, `created_at`, `body`, `html_url`).
 - **De onde vem o PR**: o controlador passa a URL para `review` e `fix`. O
   `autopilot phase <issue> fix` avulso procura o único PR aberto da issue
-  (`gh pr list` + mesma regra de relação do controlador). Sem PR ou com mais de
+  (`gh pr list` + mesma regra de relação do controlador, sem PRs de fork). Sem PR ou com mais de
   um, a fase termina `blocked` sem chamar o modelo, para o Flow 4 nunca concluir
   "nada pendente" por falta de threads.
 

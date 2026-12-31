@@ -444,6 +444,5 @@ assert_not_contains "não busca reviews pelo gh"       "$LEITURA" 'gh api repos/
 
 > 3. Na rodada 2 em diante, as revisões anteriores e as respostas a elas: leia o arquivo de contexto filtrado que a mensagem indica (`AUTOPILOT_CONTEXT_FILE`), campos `pr.review_comments` (threads inline) e `pr.reviews` (corpos das revisões); no Codex, esses dados já vêm na própria mensagem. Não busque comentários pelo `gh`: o que não está ali é de quem não tem permissão de escrita.
 
-Se a parte depois de `## Como publicar` mandar reler threads, trocar pelo mesmo arquivo; publicar (POST) segue como está.
 - [ ] **Step 3:** `docs/uso.md`: seção "Quem pode entrar na fila" (regra, label a criar, reaprovação, comentários, motivo em stderr, limite do `gh api` espontâneo). `SECURITY.md`: substituir "Use em repositórios em que você confia em quem abre issues" pela regra e o limite.
 - [ ] **Step 4:** verificação completa passa. **Step 5:** commit `docs: regra de confiança na revisão e no uso (#8)`.
