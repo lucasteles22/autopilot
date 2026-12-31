@@ -15,14 +15,50 @@ Code use `/autopilot`, no Codex use `$autopilot`. No terminal, o equivalente é
 | `--issue 31 --resume` | Continua o estado individual da issue. |
 | `--issue 31 --retry-planning` | Só no Codex: refaz um planejamento bloqueado, no mesmo worktree. |
 | `--reset` | Arquiva o estado antigo e recomeça a seleção. |
+| `--order labels` ou `score` | Escolhe como ordenar uma fila nova, acima do `.autopilot.json`. |
 
 Issues com responsável ou com as labels `blocked`, `wontfix`, `question`, `epic`,
 `duplicate` e `needs-human` ficam fora da fila. `needs-human-review` impede o
 merge automático enquanto a label existir.
 
-Numa fila nova pelo terminal, consulte `--candidates` e envie as notas em JSON pela
-entrada padrão, como descreve o [guia das entradas](../refs/autopilot-entry.md).
-Os assistentes fazem isso sozinhos.
+Numa fila nova pelo terminal no modo padrão (`score`), consulte `--candidates` e
+envie as notas em JSON pela entrada padrão, como descreve o
+[guia das entradas](../refs/autopilot-entry.md). Os assistentes fazem isso
+sozinhos. No modo `labels` não há notas.
+
+## Ordem da fila
+
+Por padrão o assistente dá notas de ganho e esforço, e a fila sai por ganho sobre
+esforço. Se o repositório já usa labels de prioridade e esforço, crie
+`.autopilot.json` na raiz:
+
+```json
+{
+  "order": "labels",
+  "priority": {"P0": 1, "P1": 2, "P2": 3},
+  "effort": {"effort:S": 1, "effort:M": 2, "effort:L": 3}
+}
+```
+
+O número menor vem antes: mais prioritário ou menor esforço (de 1 a 1000000).
+Labels diferentes podem ter o mesmo número, a caixa é ignorada e não há nomes
+padrão. A fila sai por prioridade, depois esforço, depois número da issue. Como
+no modo padrão, só entram as 200 issues abertas mais recentes.
+
+| Na issue, em cada dimensão | Valor usado |
+|---|---|
+| labels mapeadas com o mesmo número | esse número |
+| nenhuma label mapeada | maior número do mapa + 1 (vai para o fim) |
+| labels mapeadas com números diferentes | o maior deles (o pior) |
+
+`--dry-run` mostra, por candidata, os valores, as labels usadas e a regra
+aplicada. `--candidates` imprime só `{"order": "labels"}`; para listar as
+candidatas, acrescente `--order score`. Nesse modo nada é lido da entrada padrão.
+
+Versione o arquivo: um worktree só o vê se ele estiver no commit. Arquivo
+inválido interrompe a montagem da fila (código 3). Ele só vale para filas novas:
+`--resume` conserva a ordem gravada e `--issue` não ordena. Os filtros de
+elegibilidade não mudam.
 
 ## Quem pode entrar na fila
 

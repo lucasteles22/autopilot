@@ -15,6 +15,7 @@ pub mod json;
 pub mod lock;
 pub mod mem;
 pub mod merge;
+pub mod order;
 pub mod planning;
 pub mod platform;
 pub mod proc;

@@ -71,7 +71,8 @@ if client == "gh":
     elif cmd == "issue view":
         print(json.dumps(issue))
     elif cmd == "issue list":
-        print(json.dumps([issue, dict(issue, number=32, labels=[dict(name="needs-human")]),
+        extra = [dict(issue, number=33, labels=[dict(name=n) for n in json.loads(knob("extra"))])] if knob("extra") else []
+        print(json.dumps(extra + [issue, dict(issue, number=32, labels=[dict(name="needs-human")]),
                           dict(issue, number=33, assignees=[dict(login="somebody")])]))
     elif cmd == "pr list":
         print(json.dumps([pr] if (root/"open").exists() else []))

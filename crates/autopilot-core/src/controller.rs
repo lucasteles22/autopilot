@@ -1,5 +1,6 @@
 //! Controlador do laço. O PID desta execução é o dono das travas.
 use std::io::{IsTerminal, Read};
+use std::path::Path;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -7,6 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::github::{approved, labels, origin_repo, pr_info, related, valid_repo};
 use crate::json::{dumps, field, int, list, num, str_field, text, truthy};
 use crate::lock::Owner;
+use crate::order::{self, Mode};
 use crate::planning::{retry_material, seed_retry};
 use crate::state::Store;
 use crate::trust::{self, Trust, Verdict};
@@ -21,7 +23,7 @@ const TRUST_FIELDS: &str = "number,author,labels";
 
 const USAGE: &str = "uso: autopilot run --provider <claude|codex> [--issue N] [--max N] [--label X]
                      [--needs-review] [--dry-run] [--resume] [--reset]
-                     [--candidates] [--retry-planning]";
+                     [--candidates] [--retry-planning] [--order labels|score]";
 
 #[derive(Default, Debug)]
 pub struct Args {
@@ -35,6 +37,7 @@ pub struct Args {
     pub reset: bool,
     pub candidates: bool,
     pub retry_planning: bool,
+    pub order: Option<Mode>,
 }
 
 impl Args {
@@ -64,7 +67,7 @@ impl Args {
                 *switch = true;
                 continue;
             }
-            if !["--provider", "--issue", "--max", "--label"].contains(&flag) {
+            if !["--provider", "--issue", "--max", "--label", "--order"].contains(&flag) {
                 return Err(fail(&format!("argumento não reconhecido: {item}")));
             }
             let value = inline
@@ -75,6 +78,10 @@ impl Args {
                 "--provider" => provider = Some(value),
                 "--issue" => args.issue = Some(number()?),
                 "--max" => args.max = Some(number()?),
+                "--order" => {
+                    let mode = Mode::parse(&value);
+                    args.order = Some(mode.ok_or_else(|| fail("--order precisa ser labels ou score"))?);
+                }
                 _ => args.label = Some(value),
             }
         }
@@ -89,6 +96,7 @@ impl Args {
             || single && (labelled || args.max.is_some() || args.candidates)
             || args.max.is_some_and(|n| n < 1)
             || args.resume && (args.dry_run || args.reset || args.candidates || labelled)
+            || args.order.is_some() && (single || args.resume)
             || args.retry_planning && (!args.codex || !single || args.resume || args.reset);
         if invalid {
             return Err(fail("Combinação inválida de argumentos."));
@@ -159,6 +167,15 @@ fn candidates(store: &Store, repo: &str, label: Option<&str>) -> Res<Vec<Value>>
         eprintln!("#{} fora da fila: {reason}", issue["number"]);
     }
     Ok(found)
+}
+
+/// Raiz do checkout, onde mora a configuração do repositório.
+fn checkout_root() -> Res<String> {
+    let out = proc::git().args(["rev-parse", "--show-toplevel"]).output()?;
+    if !out.ok() {
+        return Err(Stop::new(format!("Raiz do checkout não encontrada: {}", out.stderr.trim())));
+    }
+    Ok(out.line().to_string())
 }
 
 /// Linha do ledger de uma issue encerrada com o trabalho descrito em `job`.
@@ -471,6 +488,7 @@ impl Loop<'_> {
     fn prepare(&self, adopt: &mut Option<Value>) -> Res<bool> {
         let (args, store) = (self.args, self.store);
         let mut retry = None;
+        let mut by_labels = false;
         let mut queue = match args.issue {
             Some(issue) => {
                 // Antes de tocar em PR, estado ou worktree.
@@ -489,6 +507,16 @@ impl Loop<'_> {
                 vec![json!({"n": issue, "gain": 0, "effort": 0, "score": 0, "why": "--issue"})]
             }
             None => {
+                let labelled = match args.order {
+                    Some(Mode::Score) => None,
+                    flag => order::load(flag, Path::new(&checkout_root()?))?,
+                };
+                by_labels = labelled.is_some();
+                // Sem títulos nem corpos: o harness não tem o que pontuar.
+                if by_labels && args.candidates {
+                    println!("{}", dumps(&json!({"order": "labels"})));
+                    return Ok(false);
+                }
                 let issues = candidates(store, self.repo, args.label.as_deref())?;
                 if args.candidates {
                     println!("{}", dumps(&Value::Array(issues)));
@@ -498,19 +526,27 @@ impl Loop<'_> {
                     println!("Nenhuma issue elegível.");
                     return Ok(false);
                 }
-                let mut input = std::io::stdin();
-                if input.is_terminal() {
-                    return Err(Stop::new("Consulte --candidates e envie as notas JSON via stdin."));
+                match labelled {
+                    Some(order) => order.rank(&issues),
+                    None => {
+                        let mut input = std::io::stdin();
+                        if input.is_terminal() {
+                            return Err(Stop::new("Consulte --candidates e envie as notas JSON via stdin."));
+                        }
+                        let mut scores = String::new();
+                        input.read_to_string(&mut scores)?;
+                        rank(&issues, &serde_json::from_str(&scores)?)?
+                    }
                 }
-                let mut scores = String::new();
-                input.read_to_string(&mut scores)?;
-                rank(&issues, &serde_json::from_str(&scores)?)?
             }
         };
         let inherited = retry.as_ref().is_some_and(|(_, m)| truthy(&m["needs_review"]));
         let needs_review = args.needs_review || inherited;
         if args.dry_run {
             let mut simulation = json!({"queue": queue, "adopt": adopt.as_ref().map(|p| p["url"].clone())});
+            if by_labels {
+                simulation["order"] = json!("labels");
+            }
             if let Some((_, material)) = &retry {
                 simulation["retry_worktree"] = material["worktree"].clone();
                 simulation["retry_source"] = material["source"].clone();
@@ -712,6 +748,8 @@ mod tests {
             "--provider=codex --issue 31 --retry-planning --dry-run",
             "--provider codex --issue=31 --resume",
             "--provider claude --label bug --max 2",
+            "--provider claude --order labels",
+            "--provider codex --order=score --candidates",
         ] {
             assert!(parse(ok).is_ok(), "{ok}");
         }
@@ -728,6 +766,10 @@ mod tests {
             "--provider claude --dry",
             "--provider claude --issue",
             "--provider claude extra",
+            "--provider claude --order x",
+            "--provider claude --order",
+            "--provider claude --order labels --issue 3",
+            "--provider claude --order labels --resume",
         ] {
             assert_eq!(parse(bad).unwrap_err().code, 2, "{bad}");
         }
