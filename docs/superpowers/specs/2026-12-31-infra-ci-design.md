@@ -23,57 +23,82 @@ GitHub Actions, mudar a revisão ou o merge.
 Um check falho é de infraestrutura só se for `CheckRun` do GitHub Actions
 (`detailsUrl` = `https://github.com/<repo>/actions/runs/<run>/job/<job>`) e:
 
-- conclusão `FAILURE`: há anotações de nível `failure`
-  (`repos/<repo>/check-runs/<job>/annotations`) e **todas** são uma destas
-  mensagens do GitHub, ancoradas no início:
+- conclusão `FAILURE` ou `STARTUP_FAILURE`, **com ao menos uma** anotação de
+  nível `failure` (`repos/<repo>/check-runs/<job>/annotations`, todas as
+  páginas) e **todas** elas sendo uma destas mensagens do GitHub, ancoradas no
+  início:
   `The hosted runner: … lost communication with the server`,
   `The self-hosted runner: … lost communication with the server`,
   `The job was not acquired by Runner of type`,
-  `GitHub Actions has encountered an internal error when running your job`;
-- conclusão `STARTUP_FAILURE`: nenhuma anotação `failure` fora dessa lista
-  (pode não haver nenhuma). A política já trata startup como infraestrutura.
+  `GitHub Actions has encountered an internal error when running your job`.
+
+Startup sem anotação (ex.: workflow inválido no próprio PR) vai para `fix`.
 
 Todo o resto é ambíguo e vai para `fix`: `TIMED_OUT`, `CANCELLED`, `exit code`,
 desligamento do runner, `StatusContext`, CI externo, anotação ilegível. A
 repetição só acontece quando **todos** os checks falhos são de infraestrutura,
 porque `gh run rerun --failed` repete todos os jobs falhos da execução.
+Limitação aceita: numa matriz com `fail-fast`, os irmãos `CANCELLED` mandam o
+conjunto para `fix`.
 
 ## Repetição
 
-No passo `ci` do controlador, antes de `fix`:
+No passo `ci` do controlador, antes de `fix`. Cada execução falha é conferida
+em `repos/<repo>/actions/runs/<run>`. O `run_attempt` do GitHub é a fonte de
+verdade sobre "já foi repetida"; o registro local serve de auditoria e para
+reconhecer a tentativa antiga ainda visível. Falha nessa leitura é erro do laço
+(retomável). `head_sha` diferente do SHA do PR: ambíguo, `fix`.
 
-- A execução é conferida em `repos/<repo>/actions/runs/<run>`: `head_sha` tem
-  de ser o SHA do PR (senão é ambíguo). `run_attempt > 1` significa que já foi
-  repetida: não repete (vale mesmo sem estado local).
-- A tentativa (`{sha, run, jobs}`) entra em `pending.reruns` **antes** de
-  `gh run rerun <run> --failed`, e vai para o ledger ao encerrar. Uma queda no
-  meio nunca gera segunda repetição.
-- Depois o controlador comenta no PR
-  `autopilot: rerun de infraestrutura — <checks> (run <id>)` (melhor esforço;
-  é o marcador que a fase `fix` já respeita) e volta a esperar o CI.
-- Falha com os mesmos ids de job registrados é o GitHub ainda mostrando a
-  tentativa antiga: espera, até `AUTOPILOT_CI_TIMEOUT`, e então bloqueia.
-- Job novo falhando por infraestrutura na mesma execução e SHA: bloqueia.
-- `gh run rerun` recusado: bloqueia com o erro do `gh`.
+Para cada execução, com registro `{sha, run, jobs, requested}`:
+
+| Situação | Desfecho |
+|---|---|
+| job falho está no registro com `requested: true` | o GitHub ainda mostra a tentativa antiga: esperar |
+| `run_attempt > 1` e job falho fora do registro | persistente |
+| `run_attempt == 1` e `status` diferente de `completed` | esperar |
+| `run_attempt == 1` e `completed`, sem `requested` | repetir |
+
+`run_attempt > 1` com job do registro sem `requested` (queda logo após o
+comando) também é a tentativa antiga: esperar. Com várias execuções: se
+**qualquer** uma é persistente, bloqueia sem repetir nenhuma; senão repete as
+que pedem repetição; senão espera. A espera usa `AUTOPILOT_CI_POLL_S` e dura no
+máximo `AUTOPILOT_CI_TIMEOUT`; estourou, bloqueia dizendo que o GitHub não
+mostrou nova tentativa.
+
+Ao repetir: grava o registro em `pending.reruns` com `requested: false`, roda
+`gh run rerun <run> --failed`, grava `requested: true` e comenta no PR
+`autopilot: rerun de infraestrutura — <checks> (run <id>)` (melhor esforço; é o
+marcador que a fase `fix` já respeita, por check e por PR). Depois volta a
+esperar o CI. Se o comando falha:
+
+- recusa definitiva (`HTTP 403`, ou "cannot be rerun"): bloqueia com o erro;
+- qualquer outra falha: erro do laço. Na retomada, `run_attempt == 1` com
+  `requested: false` prova que nada foi repetido e o comando pode ir de novo;
+  `run_attempt > 1` mostra que foi, e não há segunda repetição.
+
+`state.rs` passa a preservar `reruns` em `set_pending` e em `record` (ledger).
 
 O motivo de parada diz checks, execução (URL), SHA e o que fazer: conferir o
-status do GitHub Actions (e o workflow, se o PR o altera), repetir o job à mão
-e rodar `--issue N`.
+status do GitHub Actions, repetir o job à mão e rodar `--issue N`.
 
 ## Encaminhamento à fase `fix`
 
 O contexto filtrado da fase (`AUTOPILOT_CONTEXT_FILE`) ganha `ci`: para cada
-check falho (até 10), `name`, `conclusion`, `url`, `annotations` e `log`
+check falho (até 10), `name`, `conclusion`, `url`, `run_attempt`, `annotations` e `log`
 (o fim de `gh run view <run> --job <job> --log-failed`, até 60 linhas e
 4000 caracteres). O que não puder ser lido fica vazio. Vale para Claude e
 Codex, inclusive no `autopilot phase … fix` avulso, e em retomadas, porque é
 coletado no despacho. O Flow 4 do orchestrator passa a citar a chave e a
-tratá-la como dado.
+tratá-la como dado, sem repetir execução com `run_attempt > 1`.
 
 A revisão e o merge não mudam: continuam amarrados ao SHA.
 
 ## Testes
 
 Unidade para o reconhecimento das mensagens. Contrato com `gh` e modelos
-falsos: repetição sem modelo nem push; persistência; retomada sem segunda
-repetição; falha de código e timeout seguindo para `fix` com nome e log.
+falsos: repetição sem modelo nem push, com a tentativa no ledger; persistência;
+`run_attempt = 2` sem estado local (bloqueia, sem rerun); execução ainda não
+concluída; recusa do rerun (definitiva e transitória); retomada sem segunda
+repetição; `head_sha` divergente, mistura de infraestrutura com código,
+`STARTUP_FAILURE` sem anotação, falha de código e timeout seguindo para `fix`
+com nome e log.
