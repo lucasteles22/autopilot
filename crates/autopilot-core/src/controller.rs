@@ -507,7 +507,10 @@ impl Loop<'_> {
                 vec![json!({"n": issue, "gain": 0, "effort": 0, "score": 0, "why": "--issue"})]
             }
             None => {
-                let labelled = order::load(args.order, Path::new(&checkout_root()?))?;
+                let labelled = match args.order {
+                    Some(Mode::Score) => None,
+                    flag => order::load(flag, Path::new(&checkout_root()?))?,
+                };
                 by_labels = labelled.is_some();
                 // Sem títulos nem corpos: o harness não tem o que pontuar.
                 if by_labels && args.candidates {

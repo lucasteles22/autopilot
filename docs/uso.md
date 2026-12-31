@@ -42,7 +42,8 @@ esforço. Se o repositório já usa labels de prioridade e esforço, crie
 
 O número menor vem antes: mais prioritário ou menor esforço (de 1 a 1000000).
 Labels diferentes podem ter o mesmo número, a caixa é ignorada e não há nomes
-padrão. A fila sai por prioridade, depois esforço, depois número da issue.
+padrão. A fila sai por prioridade, depois esforço, depois número da issue. Como
+no modo padrão, só entram as 200 issues abertas mais recentes.
 
 | Na issue, em cada dimensão | Valor usado |
 |---|---|

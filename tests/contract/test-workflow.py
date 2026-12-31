@@ -256,13 +256,32 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(self.events.read_text(), "")
 
     def test_label_order_runs_without_stdin(self):
-        config = self.repo/".autopilot.json"
-        config.write_text(self.LABELS)
-        self.invoke("claude", "--max", "1", "--needs-review")
-        self.assertEqual(self.ledger_of("fixture-demo.json")["ledger"][0]["status"], "ready")
+        for provider in ("claude", "codex"):
+            with self.subTest(provider):
+                self.setUp()
+                (self.repo/".autopilot.json").write_text(self.LABELS)
+                # O gh lista a #33 antes; as labels põem a #31 na frente.
+                self.put("extra", '["P1", "S"]')
+                self.put("labels", '["P0", "M"]')
+                self.invoke(provider, "--max", "1", "--needs-review")
+                state = self.ledger_of("fixture-demo.json")
+                self.assertEqual([(x["n"], x["status"]) for x in state["ledger"]], [(31, "ready")])
+                self.assertEqual([(x["n"], x["priority"], x["effort"], x["why"]) for x in state["queue"]],
+                                 [(33, 2, 1, "prioridade 2 (P1); esforço 1 (S)")])
+
+    def test_order_score_overrides_the_file(self):
+        (self.repo/".autopilot.json").write_text(self.LABELS)
+        self.put("extra", '["P0", "S"]')
+        scores = ('[{"n":31,"gain":5,"effort":1,"why":"demo"},'
+                  '{"n":33,"gain":1,"effort":5,"why":"demo"}]')
+        preview = json.loads(self.invoke("claude", "--order", "score", "--dry-run", data=scores))
+        self.assertEqual([x["n"] for x in preview["queue"]], [31, 33])
+        self.assertNotIn("order", preview)
+        preview = json.loads(self.invoke("claude", "--dry-run"))
+        self.assertEqual([x["n"] for x in preview["queue"]], [33, 31])
 
     def test_label_order_resume_keeps_the_frozen_queue(self):
-        # A ordem por labels poria a #5 antes da #31; a fila gravada manda.
+        # Fila gravada fora da ordem de desempate: retomar não reordena nem lê a configuração.
         (self.repo/".autopilot.json").write_text("arquivo quebrado")
         subprocess.run([BIN, "state", "init", "fixture/demo", '[{"n":31},{"n":5}]'],
                        cwd=self.repo, env=self.env, check=True, capture_output=True)

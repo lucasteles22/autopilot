@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use crate::github::labels;
-use crate::json::{int, object};
+use crate::json::int;
 use crate::{Res, Stop};
 
 pub const FILE: &str = ".autopilot.json";
@@ -45,7 +45,11 @@ pub fn load(flag: Option<Mode>, root: &Path) -> Res<Option<LabelOrder>> {
     let path = root.join(FILE);
     let fail = |why: String| Stop::new(format!("{}: {why}", path.display()));
     let config = match std::fs::read_to_string(&path) {
-        Ok(raw) => object(&raw).map_err(|e| fail(e.message))?,
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => return Err(fail("precisa ser um objeto JSON".into())),
+            Err(e) => return Err(fail(format!("JSON inválido: {e}"))),
+        },
         Err(e) if e.kind() == ErrorKind::NotFound => Default::default(),
         Err(e) => return Err(fail(e.to_string())),
     };
@@ -219,6 +223,7 @@ mod tests {
             let error = load(None, &dir("invalid", Some(bad))).unwrap_err();
             assert_eq!(error.code, 3, "{bad}");
             assert!(error.message.contains(FILE), "{bad}: {error}");
+            assert!(!error.message.contains("modelo"), "{bad}: {error}");
         }
     }
 }
