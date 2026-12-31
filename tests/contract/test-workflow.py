@@ -229,6 +229,48 @@ class Workflow(unittest.TestCase):
         self.assertIn("já terminou", self.invoke("codex", "--resume"))
         self.assertFalse(list(self.state.rglob("owner")))
 
+    LABELS = '{"order":"labels","priority":{"P0":1,"P1":2},"effort":{"S":1,"M":2}}'
+
+    def test_label_order_previews_without_scores(self):
+        for provider in ("claude", "codex"):
+            with self.subTest(provider):
+                self.setUp()
+                (self.repo/".autopilot.json").write_text(self.LABELS)
+                self.put("labels", '["P0", "P1"]')
+                self.assertEqual(json.loads(self.invoke(provider, "--candidates")), {"order": "labels"})
+                preview = json.loads(self.invoke(provider, "--dry-run"))
+                self.assertEqual(preview["order"], "labels")
+                # A #32 da fixture tem needs-human e continua fora.
+                self.assertEqual(preview["queue"], [dict(
+                    n=31, priority=2, effort=3, priority_labels=["P0", "P1"], effort_labels=[],
+                    why="prioridade 2 (conflito entre P0, P1: vale o pior); "
+                        "esforço 3 (sem label: vai para o fim)")])
+                listed = json.loads(self.invoke(provider, "--candidates", "--order", "score"))
+                self.assertEqual([x["number"] for x in listed], [31])
+                # De uma subpasta vale o arquivo da raiz.
+                root, self.repo = self.repo, self.repo/"sub"
+                self.repo.mkdir()
+                self.assertEqual(json.loads(self.invoke(provider, "--candidates")), {"order": "labels"})
+                self.repo = root
+                self.assertFalse(self.state.exists())
+                self.assertEqual(self.events.read_text(), "")
+
+    def test_label_order_runs_without_stdin(self):
+        config = self.repo/".autopilot.json"
+        config.write_text(self.LABELS)
+        self.invoke("claude", "--max", "1", "--needs-review")
+        self.assertEqual(self.ledger_of("fixture-demo.json")["ledger"][0]["status"], "ready")
+
+    def test_label_order_resume_keeps_the_frozen_queue(self):
+        # A ordem por labels poria a #5 antes da #31; a fila gravada manda.
+        (self.repo/".autopilot.json").write_text("arquivo quebrado")
+        subprocess.run([BIN, "state", "init", "fixture/demo", '[{"n":31},{"n":5}]'],
+                       cwd=self.repo, env=self.env, check=True, capture_output=True)
+        self.invoke("claude", "--resume", "--max", "1", "--needs-review")
+        state = json.loads((self.state/"fixture-demo.json").read_text())
+        self.assertEqual([x["n"] for x in state["queue"]], [5])
+        self.assertEqual(state["ledger"][0]["n"], 31)
+
     def test_lock(self):
         def lock(*args, rc=0):
             result = subprocess.run([BIN, "state", *args], cwd=self.repo, capture_output=True,
