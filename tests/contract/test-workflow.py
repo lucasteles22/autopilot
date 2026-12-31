@@ -53,6 +53,7 @@ class Workflow(unittest.TestCase):
         result = subprocess.run([BIN, "run", "--provider", provider, *args],
                                 cwd=self.repo, env=self.env, text=True, input=data, capture_output=True,
                                 timeout=45)
+        self.stderr = result.stderr
         self.assertEqual(result.returncode, rc, result.stdout+result.stderr)
         return result.stdout
 
@@ -83,6 +84,123 @@ class Workflow(unittest.TestCase):
                     self.assertTrue(later)
                     for s in later:
                         self.assertIn("TRUSTED-pulls/44/comments", s["context"])
+
+    SCORES = '[{"n":31,"gain":5,"effort":2,"why":"demo"}]'
+    T1, T2, T3 = "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z", "2026-01-01T00:00:03Z"
+
+    def put(self, name, value):
+        (self.root/name).write_text(value)
+
+    def labeled(self, actor, at):
+        return dict(event="labeled", label=dict(name="autopilot-approved"), actor=dict(login=actor), created_at=at)
+
+    def listed(self):
+        return [x["number"] for x in json.loads(self.invoke("claude", "--candidates"))]
+
+    def ledger_of(self, name):
+        return json.loads((self.state/name).read_text())
+
+    def test_untrusted_issue_is_left_out(self):
+        self.put("author", "intruder")
+        for provider in ("claude", "codex"):
+            self.assertEqual(json.loads(self.invoke(provider, "--candidates")), [])
+            self.assertIn("#31 fora da fila", self.stderr)
+            self.invoke(provider, "--dry-run")
+            self.assertIn("#31 fora da fila", self.stderr)
+            self.invoke(provider, "--issue", "31", rc=3)
+            self.assertIn("autopilot-approved", self.stderr)
+        self.assertEqual(self.trace(), [])
+        self.assertFalse((self.repo/".claude"/"worktrees").exists())
+        self.assertFalse(list(self.state.glob("*.json")))
+
+    def test_maintainer_approval(self):
+        self.put("author", "intruder")
+        self.put("labels", '["autopilot-approved"]')
+        events = lambda *e: self.put("events-issue.json", json.dumps(list(e)))
+        events(self.labeled("triager", self.T1))
+        self.assertEqual(self.listed(), [])
+        events(self.labeled("maintainer", self.T1))
+        self.assertEqual(self.listed(), [31])
+        self.put("edited", self.T2)
+        self.assertEqual(self.listed(), [])
+        events(self.labeled("maintainer", self.T1), self.labeled("maintainer", self.T3))
+        self.assertEqual(self.listed(), [31])
+        (self.root/"edited").unlink()
+        events(self.labeled("maintainer", self.T1), dict(event="renamed", created_at=self.T2))
+        self.assertEqual(self.listed(), [])
+
+    def test_permission_failure(self):
+        self.put("fail-after", "0")
+        self.assertEqual(self.listed(), [])
+        self.invoke("claude", "--issue", "31", rc=3)
+        self.assertEqual(self.trace(), [])
+
+    def test_trust_lost_before_dispatch_is_skipped(self):
+        self.put("revoke-after", "1")
+        self.invoke("claude", data=self.SCORES)
+        row = self.ledger_of("fixture-demo.json")["ledger"][-1]
+        self.assertEqual(row["status"], "skipped")
+        self.assertIn("maintainer", row["reason"])
+        self.assertEqual(self.trace(), [])
+
+    def test_trust_lost_between_dispatch_and_phase_blocks(self):
+        # Consultas 1 (--issue) e 2 (despacho) passam; a da fase já não.
+        self.put("revoke-after", "2")
+        self.invoke("codex", "--issue", "31")
+        row = self.ledger()
+        self.assertEqual((row["status"], row["worktree"]), ("blocked", None))
+        self.assertIn("maintainer", row["reason"])
+        self.assertEqual(self.trace(), [])
+        self.assertFalse((self.root/"prompts").exists())
+        self.assertFalse((self.repo/".claude"/"worktrees").exists())
+
+    def test_permission_failure_at_dispatch_keeps_the_queue(self):
+        self.put("fail-after", "1")
+        self.invoke("claude", data=self.SCORES, rc=3)
+        state = self.ledger_of("fixture-demo.json")
+        self.assertEqual([x["n"] for x in state["queue"]], [31])
+        self.assertEqual(state["ledger"], [])
+        self.assertEqual(self.trace(), [])
+
+    def test_trust_is_rechecked_on_resume(self):
+        (self.root/"interrupt").touch()
+        self.invoke("claude", data=self.SCORES, rc=3)
+        # "interrupt" fica: o bloqueio precisa vir antes do passo ci, que não chama modelo.
+        # A fixture do Claude não cria worktree: o teste o registra.
+        tree = self.repo/".claude"/"worktrees"/"issue-31-demo"
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "issue-31-demo", str(tree)],
+                       cwd=self.repo, check=True)
+        self.put("author", "intruder")
+        self.invoke("claude", "--resume")
+        row = self.ledger_of("fixture-demo.json")["ledger"][-1]
+        self.assertEqual((row["status"], row["pr"]), ("blocked", "https://github.com/fixture/demo/pull/44"))
+        self.assertEqual((row["worktree"], row["cost_usd"]), (str(tree), 1.5))
+        self.assertIn("intruder", row["reason"])
+        self.assertTrue(tree.is_dir())
+        self.assertEqual(self.trace(), ["deliver"])
+
+    def test_interrupted_delivery_without_pending_is_blocked(self):
+        (self.root/"publication-interrupt").touch()
+        self.invoke("codex", data=self.SCORES, rc=3)
+        state = self.ledger_of("fixture-demo.json")
+        self.assertEqual((state["pending"], state["current"]["n"]), (None, 31))
+        before = self.trace()
+        self.put("author", "intruder")
+        self.invoke("codex", "--resume")
+        row = self.ledger_of("fixture-demo.json")["ledger"][-1]
+        self.assertEqual((row["status"], row["pr"]), ("blocked", None))
+        self.assertEqual(row["worktree"], str(self.repo/".claude"/"worktrees"/"issue-31-demo"))
+        self.assertEqual(self.trace(), before)
+
+    def test_single_issue_resume_keeps_pending(self):
+        (self.root/"interrupt").touch()
+        self.invoke("claude", "--issue", "31", rc=3)
+        (self.root/"interrupt").unlink()
+        self.put("author", "intruder")
+        before = self.ledger_of("fixture-demo-issue-31.json")["pending"]
+        self.invoke("codex", "--issue", "31", "--resume", rc=3)
+        self.assertEqual(self.ledger_of("fixture-demo-issue-31.json")["pending"], before)
+        self.assertEqual(self.trace(), ["deliver"])
 
     def test_simulation(self):
         for provider in ("claude", "codex"):
