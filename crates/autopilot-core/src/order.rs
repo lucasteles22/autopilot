@@ -127,6 +127,9 @@ impl LabelOrder {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     const CONFIG: &str =
@@ -136,18 +139,30 @@ mod tests {
         json!({"number": n, "labels": names.iter().map(|l| json!({"name": l})).collect::<Vec<_>>()})
     }
 
-    fn dir(name: &str, config: Option<&str>) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("autopilot-order-{}-{name}", std::process::id()));
+    /// Diretório temporário exclusivo da chamada, removido ao sair de escopo.
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dir(config: Option<&str>) -> Dir {
+        // Os testes rodam em paralelo: o PID sozinho não separa as chamadas.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("autopilot-order-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         if let Some(config) = config {
             std::fs::write(dir.join(FILE), config).unwrap();
         }
-        dir
+        Dir(dir)
     }
 
     fn order() -> LabelOrder {
-        load(None, &dir("order", Some(CONFIG))).unwrap().unwrap()
+        load(None, &dir(Some(CONFIG)).0).unwrap().unwrap()
     }
 
     #[test]
@@ -191,17 +206,17 @@ mod tests {
 
     #[test]
     fn load_modes() {
-        let absent = dir("absent", None);
-        assert!(load(None, &absent).unwrap().is_none());
-        assert_eq!(load(Some(Mode::Labels), &absent).unwrap_err().code, 3);
-        let optional = dir("optional", Some(r#"{"priority":{"a":1},"effort":{"b":1}}"#));
-        assert!(load(None, &optional).unwrap().is_none());
-        assert!(load(Some(Mode::Labels), &optional).unwrap().is_some());
-        assert!(load(Some(Mode::Score), &dir("broken", Some("x"))).unwrap().is_none());
+        let absent = dir(None);
+        assert!(load(None, &absent.0).unwrap().is_none());
+        assert_eq!(load(Some(Mode::Labels), &absent.0).unwrap_err().code, 3);
+        let optional = dir(Some(r#"{"priority":{"a":1},"effort":{"b":1}}"#));
+        assert!(load(None, &optional.0).unwrap().is_none());
+        assert!(load(Some(Mode::Labels), &optional.0).unwrap().is_some());
+        assert!(load(Some(Mode::Score), &dir(Some("x")).0).unwrap().is_none());
         // Ilegível não é ausente.
-        let unreadable = dir("unreadable", None);
-        std::fs::create_dir(unreadable.join(FILE)).unwrap();
-        assert!(load(None, &unreadable).is_err());
+        let unreadable = dir(None);
+        std::fs::create_dir(unreadable.0.join(FILE)).unwrap();
+        assert!(load(None, &unreadable.0).is_err());
     }
 
     #[test]
@@ -220,7 +235,7 @@ mod tests {
             r#"{"priority":{"a":1,"A":2}}"#,
             r#"{"priority":[]}"#,
         ] {
-            let error = load(None, &dir("invalid", Some(bad))).unwrap_err();
+            let error = load(None, &dir(Some(bad)).0).unwrap_err();
             assert_eq!(error.code, 3, "{bad}");
             assert!(error.message.contains(FILE), "{bad}: {error}");
             assert!(!error.message.contains("modelo"), "{bad}: {error}");
