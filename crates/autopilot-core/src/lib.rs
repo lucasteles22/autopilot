@@ -19,6 +19,7 @@ pub mod planning;
 pub mod platform;
 pub mod proc;
 pub mod state;
+pub mod trust;
 pub mod watch;
 
 pub use error::{Res, Stop};
