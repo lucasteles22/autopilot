@@ -24,6 +24,41 @@ Numa fila nova pelo terminal, consulte `--candidates` e envie as notas em JSON p
 entrada padrão, como descreve o [guia das entradas](../refs/autopilot-entry.md).
 Os assistentes fazem isso sozinhos.
 
+## Quem pode entrar na fila
+
+Só chega ao modelo o texto de quem o repositório confia. Uma issue é confiável
+quando:
+
+- o autor tem permissão de escrita (`write`, `maintain` ou `admin`; triagem não
+  basta); ou
+- ela tem a label `autopilot-approved`, aplicada por último por alguém com essa
+  permissão, e o título e o corpo não foram editados desde então (edição no
+  mesmo segundo da label também recusa).
+
+A label precisa existir no repositório
+(`gh label create autopilot-approved`). Depois de uma edição, reaprove: remova a
+label e aplique de novo.
+
+Os comentários da issue e do PR (inline, reviews e conversa) só entram no
+contexto se o autor tiver permissão de escrita, mesmo em issue confiável. O
+harness recebe esse contexto já filtrado.
+
+A regra vale na fila, no `--issue`, antes de despachar cada issue congelada e em
+cada fase, inclusive `autopilot phase`. Na fila, a issue recusada fica de fora e
+o motivo sai em stderr como `#N fora da fila: ...` (o stdout segue em JSON). Com
+`--issue`, o comando termina em erro e diz como aprovar. Se a confiança se perde
+depois de a fila congelar, a issue não iniciada é pulada e a iniciada fica
+`blocked`, com PR e worktree preservados. Se o GitHub não confirmar uma permissão
+ou edição, nada é processado: na montagem da fila a issue fica fora; no
+`--issue`, no despacho e nas fases é erro, e o que já está na fila continua lá.
+
+Limite: nas fases em que o modelo tem shell, nada o impede de consultar o GitHub
+por conta própria (`gh api`). O uso manual de `/orchestrator` não aplica o filtro.
+
+`autopilot update` preserva um `orchestrator.md` que você editou. A cópia antiga
+não traz a instrução do arquivo de contexto, mas a política que o Autopilot
+anexa a cada fase de implementação e correção continua exigindo o uso dele.
+
 ## Quando algo para
 
 - **Issue bloqueada**: o motivo aparece no resumo e o worktree é preservado.

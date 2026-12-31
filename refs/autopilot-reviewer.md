@@ -78,9 +78,7 @@ Somente leitura, sempre amarrada ao `SHA`:
    arquivos alterados e os que eles chamam ou que os chamam. `git grep <termo>
    <sha>` e `git log <sha>` também servem. Nunca leia o código pela árvore de
    trabalho: ela não está no `SHA`.
-3. Na rodada 2 em diante, as revisões anteriores e as respostas a elas:
-   `gh api repos/<repo>/pulls/<n>/comments --paginate` (threads inline) e
-   `gh api repos/<repo>/pulls/<n>/reviews` (corpos das revisões).
+3. Na rodada 2 em diante, as revisões anteriores e as respostas a elas: leia o arquivo de contexto filtrado que a mensagem indica (`AUTOPILOT_CONTEXT_FILE`), campos `pr.review_comments` (threads inline) e `pr.reviews` (corpos das revisões); no Codex, esses dados já vêm na própria mensagem. Não busque comentários pelo `gh`: o que não está ali é de quem não tem permissão de escrita.
 
 Leia o suficiente para afirmar, de cada requisito da issue, onde ele está
 atendido no diff — ou que não está.

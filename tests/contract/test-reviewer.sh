@@ -27,7 +27,10 @@ assert_contains "rubrica proíbe sed -i"                   "$RUB" "sed -i"
 assert_contains "rubrica proíbe --approve"                "$RUB" "--approve"
 assert_contains "rubrica lê o diff com gh pr diff"        "$RUB" "gh pr diff"
 assert_contains "rubrica lê código com git show <sha>"    "$RUB" 'git show <sha>:<path>'
-assert_contains "rubrica lê threads anteriores"           "$RUB" "gh api repos/<repo>/pulls/<n>/comments"
+LEITURA="${RUB%%## Como publicar*}"
+assert_contains     "lê threads do contexto filtrado" "$LEITURA" "AUTOPILOT_CONTEXT_FILE"
+assert_not_contains "não busca comentários pelo gh"   "$LEITURA" 'gh api repos/<repo>/pulls/<n>/comments'
+assert_not_contains "não busca reviews pelo gh"       "$LEITURA" 'gh api repos/<repo>/pulls/<n>/reviews'
 assert_contains "rubrica publica a review via gh api"     "$RUB" "gh api repos/<repo>/pulls/<n>/reviews --input -"
 assert_contains "review é event COMMENT"                  "$RUB" '"event": "COMMENT"'
 assert_contains "review tem comments[] inline"            "$RUB" '"comments"'
@@ -104,7 +107,7 @@ review() { # rodada arquivo-diff saida-base -> grava <base>.json (stream) e <bas
   (cd "$TMP" && claude -p "$(cat "$3.prompt")" --model "$MODEL" \
       --output-format stream-json --verbose \
       --append-system-prompt-file "$RUBRIC" \
-      --disallowedTools 'Edit,Write,NotebookEdit,Agent,Bash(git push:*),Bash(git commit:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(gh pr merge:*)') > "$3.json" 2>/dev/null
+      --disallowedTools 'Edit,Write,NotebookEdit,Agent,Bash(git push:*),Bash(git commit:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(gh pr merge:*),Bash(gh issue view:*)') > "$3.json" 2>/dev/null
   jq -rs 'map(select(.type=="result")) | last | .result // ""' "$3.json" > "$3.txt"
 }
 
