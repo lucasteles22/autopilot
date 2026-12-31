@@ -882,6 +882,11 @@ printf '1' > "$T/gh/api_repos%2F{owner}%2F{repo}%2Fcollaborators%2Fintruder%2Fpe
 "$R" 31 deliver >/dev/null 2>&1; RC=$?
 assert_eq       "permissão falhou: erro, não bloqueio" "$([ "$RC" != 0 ] && [ "$RC" != 2 ] && echo sim || echo nao)" "sim"
 assert_eq       "permissão falhou: sem modelo"       "$([ -e "$T/argv" ] && echo sim || echo nao)" "nao"
+# Autor confiável, mas a permissão de quem comentou não é confirmada: nada é omitido em silêncio.
+jq -cn '{number:31, title:"T", body:"C", comments:[{author:{login:"intruder"}, body:"x"}], author:{login:"maintainer"}, labels:[]}' > "$T/gh/issue_view_31"
+"$R" 31 deliver >/dev/null 2>&1; RC=$?
+assert_eq       "permissão de comentário falhou: erro" "$([ "$RC" != 0 ] && [ "$RC" != 2 ] && echo sim || echo nao)" "sim"
+assert_eq       "permissão de comentário falhou: sem modelo" "$([ -e "$T/argv" ] && echo sim || echo nao)" "nao"
 gh_fixture "https://github.com/acme/widgets/pull/9" abc123 7 "T" "C"
 printf '[]\n' > "$T/gh/pr_list"
 OUT="$("$R" 7 fix)"; RC=$?
