@@ -129,6 +129,12 @@ if client == "gh":
                 for c in ci["checks"]:
                     c["conclusion"] = "SUCCESS"
                 save_ci()
+            # "flap": só a releitura seguinte vê a execução em andamento.
+            if ci.get("flap"):
+                run["once"] = dict(status="in_progress")
+                save_ci()
+            with (root/"refusals").open("a") as f:
+                print(args[2], file=f)
             print(ci["rerun_error"], file=sys.stderr)
             sys.exit(1)
         event("rerun")
@@ -163,6 +169,9 @@ if client == "gh":
             print(json.dumps([dict(annotation_level="failure", message=m) for m in messages]))
         elif "/actions/runs/" in path:
             state = run_of(path.split("/")[-1])
+            if "once" in state:
+                state = dict(state, **run_of(path.split("/")[-1]).pop("once"))
+                save_ci()
             print(json.dumps(dict(head_sha=state.get("sha") or sha, run_attempt=state.get("attempt", 1),
                                   status=state.get("status", "completed"))))
         elif "/collaborators/" in path:

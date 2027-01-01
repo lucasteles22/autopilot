@@ -315,6 +315,15 @@ impl Job {
     }
 }
 
+/// Desfecho de um pedido de repetição.
+enum Rerun {
+    Accepted,
+    /// Recusado, mas a execução andou por fora. Motivo se o tempo estourar.
+    Moved(String),
+    /// Motivo de bloqueio.
+    Refused(String),
+}
+
 struct Loop<'a> {
     args: &'a Args,
     store: &'a Store,
@@ -374,11 +383,23 @@ impl Loop<'_> {
                     platform::sleep(interval)?;
                 }
                 Triage::Rerun(targets) => {
-                    waiting = None;
+                    let (mut accepted, mut moved) = (false, None);
                     for target in &targets {
-                        if let Some(why) = self.rerun(job, text(&info, "headRefOid"), target)? {
+                        match self.rerun(job, text(&info, "headRefOid"), target)? {
+                            Rerun::Accepted => accepted = true,
+                            Rerun::Moved(why) => moved = Some(why),
+                            Rerun::Refused(why) => return blocked(job.issue, why),
+                        }
+                    }
+                    // Só um pedido aceito renova o prazo.
+                    if accepted {
+                        waiting = None;
+                    }
+                    if let Some(why) = moved {
+                        if waiting.get_or_insert_with(Instant::now).elapsed() >= limit {
                             return blocked(job.issue, why);
                         }
+                        platform::sleep(interval)?;
                     }
                 }
             }
@@ -387,10 +408,14 @@ impl Loop<'_> {
 
     /// Repete os jobs falhos de uma execução. O registro é gravado antes do
     /// comando, para que a retomada não repita duas vezes.
-    fn rerun(&self, job: &mut Job, sha: &str, target: &Target) -> Res<Option<String>> {
+    fn rerun(&self, job: &mut Job, sha: &str, target: &Target) -> Res<Rerun> {
         let run = target.run;
         let record = json!({"sha": sha, "run": run, "jobs": target.jobs, "requested": false});
         let at = match job.reruns.iter().position(|r| ci::rerun_record(r, sha, run)) {
+            // A triagem não pede de novo; um registro confirmado nunca é sobrescrito.
+            Some(at) if job.reruns[at]["requested"] == true => {
+                return Err(Stop::new(format!("Repetição da execução {run} já pedida.")));
+            }
             Some(at) => {
                 job.reruns[at] = record;
                 at
@@ -403,17 +428,19 @@ impl Loop<'_> {
         self.save(job, "ci")?;
         let out = proc::gh().args(["run", "rerun", &run.to_string(), "--failed"]).output()?;
         if !out.ok() {
-            let error = out.stderr.trim();
+            let error = out.stderr.trim().replace(['\r', '\n'], " ");
             let state = ci::run_info(self.repo, run)?;
+            let reason = |what: String| {
+                ci::infra_reason("Falha de infraestrutura no CI", self.repo, sha, &[target], &what)
+            };
             // A execução andou por fora: a triagem decide com o estado novo.
             if int(&state["run_attempt"]).is_some_and(|n| n > 1) || state["status"] != "completed" {
-                return Ok(None);
+                let what = format!("e o GitHub recusou a repetição ({error}), sem desfecho no tempo limite");
+                return Ok(Rerun::Moved(reason(what)));
             }
             let forbidden = error.contains("HTTP 403") && !error.to_lowercase().contains("rate limit");
             if forbidden || error.contains("cannot be rerun") {
-                let what = format!("e o GitHub recusou a repetição ({error})");
-                let head = "Falha de infraestrutura no CI";
-                return Ok(Some(ci::infra_reason(head, self.repo, sha, &[target], &what)));
+                return Ok(Rerun::Refused(reason(format!("e o GitHub recusou a repetição ({error})"))));
             }
             return Err(Stop::new(format!("gh run rerun {run} falhou ({}): {error}", out.code)));
         }
@@ -423,7 +450,7 @@ impl Loop<'_> {
         println!("{note}");
         // Melhor esforço: o registro local e o `run_attempt` já impedem repetir de novo.
         let _ = proc::gh().args(["pr", "comment", job.url()?, "--body", &note]).output()?;
-        Ok(None)
+        Ok(Rerun::Accepted)
     }
 
     /// deliver → ci → review → fix… → merge, gravando o passo ao concluir o anterior.

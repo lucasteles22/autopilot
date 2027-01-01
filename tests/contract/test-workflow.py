@@ -507,6 +507,44 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(self.trace(), ["deliver", "rerun"])
                 self.assert_blocked("nova tentativa", "actions/runs/77", "--issue 31")
 
+    def test_infra_requested_run_is_never_rerun_again(self):
+        # O rollup mostra um job fora do registro com a execução ainda na tentativa 1.
+        for annotations in ([self.INFRA], None):
+            with self.subTest(annotations=annotations):
+                self.setUp()
+                self.ci("stale", interrupt_after_rerun=True)
+                self.invoke("claude", "--issue", "31", rc=3)
+                self.ci("stale", checks=[self.check(annotations=annotations)],
+                        runs={"77": dict(attempt=1, n=1)})
+                self.invoke("claude", "--issue", "31", "--resume")
+                self.assertEqual(self.trace(), ["deliver", "rerun"])
+                self.assert_blocked("nova tentativa")
+
+    def test_infra_unreadable_retried_run_with_record_waits(self):
+        for n in (0, 1):  # job dentro e fora do registro
+            with self.subTest(n=n):
+                self.setUp()
+                self.ci(rerun_error="HTTP 502")
+                self.invoke("claude", "--issue", "31", rc=3)
+                self.ci(checks=[self.check(annotations=None)], runs={"77": dict(attempt=2, n=n)})
+                self.invoke("claude", "--issue", "31", "--resume")
+                self.assertEqual(self.trace(), ["deliver"])
+                self.assert_blocked("nova tentativa")
+
+    def test_infra_rerun_refused_flapping_run_is_bounded(self):
+        self.env.update(AUTOPILOT_CI_TIMEOUT="2", AUTOPILOT_CI_POLL_S="1")
+        self.ci(rerun_error="HTTP 502", flap=True)
+        self.invoke("claude", "--issue", "31")
+        self.assertEqual(self.trace(), ["deliver"])
+        self.assert_blocked("HTTP 502", "actions/runs/77", "--issue 31")
+        self.assertLessEqual(len((self.root/"refusals").read_text().splitlines()), 4)
+
+    def test_infra_refusal_reason_is_one_line(self):
+        self.ci(rerun_error="HTTP 403: Resource not accessible\nsegunda linha")
+        self.invoke("claude", "--issue", "31")
+        self.assert_blocked("Resource not accessible segunda linha")
+        self.assertNotIn("\n", self.ledger()["reason"])
+
     def test_infra_rerun_refused(self):
         for error in ("HTTP 403: Resource not accessible", "run 77 cannot be rerun"):
             with self.subTest(error):

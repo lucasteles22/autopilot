@@ -176,6 +176,7 @@ pub fn infra_reason(head: &str, repo: &str, sha: &str, targets: &[&Target], what
 pub fn triage(repo: &str, info: &Value, reruns: &[Value]) -> Res<Triage> {
     let sha = text(info, "headRefOid");
     let mut runs: Vec<Target> = Vec::new();
+    let mut unreadable = Vec::new();
     for check in failed_checks(info) {
         let Some((run, job)) = actions_ids(repo, check) else { return Ok(Triage::Fix) };
         if !matches!(text(check, "conclusion"), "FAILURE" | "STARTUP_FAILURE") {
@@ -185,14 +186,9 @@ pub fn triage(repo: &str, info: &Value, reruns: &[Value]) -> Res<Triage> {
             Ok(found) if !found.is_empty() && found.iter().all(|m| infra_message(m)) => {}
             Ok(_) => return Ok(Triage::Fix),
             Err(e) if e.interrupted() => return Err(e),
-            // Job já repetido: a anotação ilegível não justifica chamar o modelo.
-            Err(_) => {
-                let asked =
-                    |r: &Value| rerun_record(r, sha, run) && r["requested"] == true && recorded(r, job);
-                if !reruns.iter().any(asked) {
-                    return Ok(Triage::Fix);
-                }
-            }
+            // Com registro de repetição, quem decide é o estado da execução.
+            Err(_) if reruns.iter().any(|r| rerun_record(r, sha, run)) => unreadable.push(run),
+            Err(_) => return Ok(Triage::Fix),
         }
         let name = check_name(check).to_string();
         match runs.iter_mut().find(|t| t.run == run) {
@@ -214,11 +210,18 @@ pub fn triage(repo: &str, info: &Value, reruns: &[Value]) -> Res<Triage> {
             return Ok(Triage::Fix);
         }
         let retried = int(&state["run_attempt"]).is_some_and(|n| n > 1);
-        let old_attempt = reruns.iter().any(|r| {
-            rerun_record(r, sha, target.run)
-                && target.jobs.iter().all(|j| recorded(r, *j))
-                && (r["requested"] == true || retried)
-        });
+        let records: Vec<_> = reruns.iter().filter(|r| rerun_record(r, sha, target.run)).collect();
+        // Execução com repetição pedida nunca é repetida de novo.
+        let asked = records.iter().any(|r| r["requested"] == true);
+        let unknown = unreadable.contains(&target.run);
+        if unknown && !asked && !retried {
+            return Ok(Triage::Fix);
+        }
+        let old_attempt = if retried {
+            unknown || records.iter().any(|r| target.jobs.iter().all(|j| recorded(r, *j)))
+        } else {
+            asked
+        };
         if old_attempt {
             stale.push(target);
         } else if retried {
