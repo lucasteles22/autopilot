@@ -75,7 +75,9 @@ no mesmo arquivo. O relatório pula linha ilegível e informa quantas pulou.
 - `subagents` (só Claude, fases `deliver` e `fix`): crítico (`autopilot-critic`)
   e revisão local, com `duration_ms` e `tokens_total` do
   `task_notification` (ou `null`), veredito e achados do crítico, e o texto do
-  parecer da revisão local (até 4000 caracteres). O custo deles já está na
+  parecer da revisão local (até 16000 caracteres, marcado quando cortado; vem do
+  `summary` do `task_notification` ou do `tool_result`, como em `critic_rounds`).
+  `subagent_type == autopilot-critic` é testado antes da descrição. O custo deles já está na
   chamada pai: nunca é somado de novo.
   Um subagente é revisão local se a descrição contém `re-review` ou começa com
   `review`/`revis`; ou, fora desses casos, contém `review|revis` e não contém
@@ -85,7 +87,7 @@ no mesmo arquivo. O relatório pula linha ilegível e informa quantas pulou.
 - Chamadas `review` guardam também `pr`, `sha` e os achados da revisão no PR: a
   seção `### Achados` do corpo da review. No Codex ela vem da própria resposta. No
   Claude o controlador lê, depois da chamada, a review publicada naquele SHA
-  (`gh api .../reviews`, só leitura, melhor esforço): a mais recente daquele SHA
+  (`gh api .../reviews`, só leitura, melhor esforço): entre as paginadas daquele SHA com `### Achados` no corpo, a mais recente
   publicada depois do início da chamada, para não herdar a da rodada anterior. Sem
   ela, o relatório diz
   `achados indisponíveis` e mostra a URL do PR.
@@ -159,7 +161,18 @@ intacto). O fluxo padrão não muda.
 Implementar o caminho curto; importar logs antigos; tabela de preços para o
 Codex; mudar o schema 2, o `summary` ou o `watch`.
 
+## Notas de implementação
+
+- No Codex a chamada grava a linha dentro de `ask`, com o `result` decidido pelo
+  processo e pela resposta (`VERDICT:`, `verdict`/`status` do JSON ou da linha
+  `AUTOPILOT_RESULT`).
+- Issue só com registros `run: null` aparece como `avulsa`, não `em andamento`.
+- Diferença de conciliação abaixo de US$ 0,005 é ignorada.
+
 ## Testes
+
+- Falha ao gravar o diário não muda o resultado da fase; resultado `interrupted`;
+  saída 64 em argumento inválido.
 
 - Unitários: extração de tokens e custo de logs Claude e Codex sintéticos, com e
   sem evento final; regra de descrição dos subagentes com os exemplos acima;
