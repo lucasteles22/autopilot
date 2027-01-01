@@ -98,6 +98,8 @@ nesta rodada, mesmo sem registro:
 A espera é a mesma da repetição. Se o resumo fica vermelho, vale a tabela
 anterior. A saída de `autopilot ci` não muda. Limitação aceita: uma repetição
 feita à mão não é gravada, e uma retomada no meio dela não a reconhece.
+Também: se outra execução é repetida na mesma volta em que há uma manual em
+curso, a manual só passa a ser acompanhada na próxima leitura vermelha.
 
 `state.rs` passa a preservar `reruns` em `set_pending` e em `record` (ledger).
 
