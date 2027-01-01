@@ -140,10 +140,14 @@ em `~/.claude/state/autopilot/logs`.
 os tokens de cada fase e o que cada revisão e o CI detectaram. Sem `dono/repo`
 vale o `origin`. Com `--issue N` saem só essa issue, os achados e os logs. Os
 dados vêm do diário (`~/.claude/state/autopilot/usage`) e dos estados; a
-confirmação de merge usa o `gh`.
+confirmação de merge usa o `gh`. Cada consulta do relatório e do diário ao
+GitHub tem limite de 15 s (`AUTOPILOT_DIARY_TIMEOUT`).
 
 Limites:
 
+- No Codex, um parecer recusado depois da resposta (push durante a revisão,
+  comentário sem `path` ou `line`, plano sem tarefas) ainda pode aparecer no
+  diário como válido.
 - Um processo morto com SIGKILL não registra a chamada.
 - O Codex não informa custo em USD. Custo desconhecido aparece como
   `indisponível` ou `(+N sem custo)`, nunca como zero.
