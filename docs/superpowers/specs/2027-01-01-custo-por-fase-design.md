@@ -32,7 +32,9 @@ acrescenta ao CI e à revisão no PR, antes de mudar o fluxo padrão.
 
 - **A. Diário de chamadas (escolhida).** Ao fim de cada chamada, o controlador lê o
   trecho de log que ela produziu e acrescenta uma linha a um JSONL. Aproveita
-  estado e logs, não muda o schema 2 e não perde tentativas.
+  estado e logs, não muda o schema 2 e mantém tentativas refeitas.
+  Limite: a linha é gravada ao fim da chamada, então `SIGKILL` ou queda da máquina
+  no meio dela não deixam registro.
 - B. Só relatar, a partir de logs e estado. Sem escrita nova, mas perde tentativas
   sobrescritas, não tem duração do Claude e não separa issues por repositório.
 - C. Linhas por fase no ledger do schema 2. Muda o formato compartilhado com
@@ -44,25 +46,41 @@ acrescenta ao CI e à revisão no PR, antes de mudar o fluxo padrão.
 
 Arquivo `<estado>/usage/<slug(dono/repo)>.jsonl` (sem o sufixo `@issue-N`), só
 acrescentado, uma linha por registro. Gravar é melhor esforço: uma falha vira
-aviso em stderr e nunca muda o resultado da fase. Nada vai para stdout.
+aviso em stderr e nunca muda o resultado da fase. Nada vai para stdout. Cada linha
+é uma única escrita em modo de acréscimo, porque a fila e um `--issue` podem gravar
+no mesmo arquivo. O relatório pula linha ilegível e informa quantas pulou.
 
 - `kind: "call"`: `id` (único), `at`, `issue`, `phase` (`deliver`, `fix`,
   `review`), `stage`, `provider`, `model`, `duration_s`, `result`, `cost_usd`
   (`null` = indisponível), `tokens` `{input, cached, output}` ou `null`, `log`,
   e, quando há parecer, `findings` (linhas) e `blocking`.
-- `stage`: `critic` e `local-review` nas chamadas do Codex com esses papéis; no
-  resto, o nome da fase. `input` inclui os tokens em cache.
+- `stage`: no Codex, `planning` (escopo, spec e plano: papel `dev` sem escrita),
+  `implement` (papel `dev` com escrita na fase `deliver`), `critic`,
+  `local-review`, `fix` e `review`. No Claude, `deliver`, `fix` e `review`:
+  planejamento e implementação acontecem na mesma sessão e não são separáveis, e o
+  relatório diz isso. `input` dos tokens inclui leitura e criação de cache;
+  `cached` é só a leitura.
 - `result`: veredito (`APPROVED`, `REVISE`, `REJECT`), `ok`, `blocked`, `error`
   (processo falhou, estourou o tempo, limite de uso, sem resposta) ou
   `interrupted`.
 - `subagents` (só Claude, fases `deliver` e `fix`): crítico (`autopilot-critic`)
-  e revisão local (subagente cuja descrição casa com `review|revis` e não com
-  `fix|apply|address|implement|corrig`), com `duration_ms` e `tokens_total` do
+  e revisão local, com `duration_ms` e `tokens_total` do
   `task_notification` (ou `null`), veredito e achados do crítico, e o texto do
   parecer da revisão local (até 4000 caracteres). O custo deles já está na
   chamada pai: nunca é somado de novo.
+  Um subagente é revisão local se a descrição contém `re-review` ou começa com
+  `review`/`revis`; ou, fora desses casos, contém `review|revis` e não contém
+  `fix|apply|address|implement|corrig`. Assim "Re-review Task 1 fix round 1" e
+  "Review the fix commit" entram, e "Fix final review findings" e "Final-review fix
+  wave" ficam fora.
+- Chamadas `review` guardam também `pr`, `sha` e os achados da revisão no PR: a
+  seção `### Achados` do corpo da review. No Codex ela vem da própria resposta. No
+  Claude o controlador lê, depois da chamada, a review publicada naquele SHA
+  (`gh api .../reviews`, só leitura, melhor esforço). Sem ela, o relatório diz
+  `achados indisponíveis` e mostra a URL do PR.
 - `kind: "ci"`: `id`, `at`, `issue`, `sha`, `failed` (nomes dos checks), gravado
-  quando a triagem do CI decide corrigir.
+  quando a triagem do CI decide corrigir. CI verde, falha de infraestrutura e CI não
+  alcançado não geram registro, e o relatório diz isso na seção de detecções.
 
 Claude: custo é `total_cost_usd` e tokens são a soma de `modelUsage`; sem evento
 `result` (morte, timeout), ambos `null`. Codex: tokens somam os `turn.completed`
@@ -76,26 +94,40 @@ com o mesmo `issue` e `sha` conta uma vez.
 ### Relatório
 
 `autopilot usage [<dono/repo>] [--issue N]` (repositório padrão: o do `origin`).
-Só lê. Sai 64 em argumento inválido.
+Não grava nada. Sai 64 em argumento inválido.
 
-- Por issue: situação no ledger (entregue se alguma linha, em qualquer estado do
-  repositório, inclusive arquivado e `--issue`, for `merged`; senão a última;
-  sem linha, em andamento) e uma linha por `stage` e provedor: chamadas, duração
-  somada, contagem por resultado, tokens, custo. Subagentes aparecem abaixo,
-  marcados como incluídos na fase, com custo indisponível.
+- Fontes: o diário e todos os estados do repositório (atual, arquivados e
+  `--issue`), com as linhas do ledger e o `pending`.
+- Situação por issue: `entregue` se alguma linha do ledger for `merged`. Para issue
+  sem `merged` mas com PR (caso comum de `ready`, mergeado à mão), consulta
+  `gh pr view <url> --json state`: `MERGED` conta como entregue. Se continuar
+  aberto, fechado ou a consulta falhar, vale a última linha; `ready` aparece como
+  `pronta (merge não confirmado)`, categoria própria, nem entregue nem não
+  entregue. Sem linha, `em andamento`.
+- Por issue, uma linha por `stage` e provedor: chamadas, duração somada, contagem
+  por resultado, tokens, custo. Subagentes aparecem abaixo, marcados como incluídos
+  na fase, com custo indisponível.
 - Custo com parte desconhecida aparece como `US$ X (+N sem custo)`; sem nada
   conhecido, `indisponível`. Nunca `0` no lugar de desconhecido.
-- Totais: custo conhecido de todas as chamadas; por issue entregue, a média do
-  custo conhecido (todas as tentativas, inclusive bloqueadas) das entregues; e à
-  parte o custo das não entregues.
-- Detecções por issue: revisão local (vereditos e bloqueantes do Codex; no
-  Claude, número de pareceres, sem contagem), CI (checks falhos por SHA) e
-  revisão no PR (rodada, veredito, bloqueantes, SHA, vindos de `review` do ledger
-  ou do pendente). `--issue N` filtra e mostra também os textos dos achados e o
-  caminho do log.
-- Issues do ledger anteriores ao diário: listadas à parte, com o custo do ledger
-  (indisponível no Codex), sem detalhe por fase, com revisão local e CI como `sem
-  registro`. Ficam fora das médias.
+- Tentativas anteriores ao diário: cada tentativa (linha do ledger ou `pending`)
+  cobre os registros da issue entre a linha anterior e a dela. Se o custo da
+  tentativa supera o custo dos registros dessa janela com resultado diferente de
+  `error` e `interrupted` (que o ledger nunca soma), a diferença entra uma vez como
+  `sem detalhe (ledger)`. Tentativa com modelo e sem nenhum registro (caso do
+  Codex, sem custo no ledger) marca a issue como parcial.
+- Totais: custo conhecido de tudo; média por issue entregue = custo conhecido das
+  entregues (todas as tentativas, inclusive bloqueadas) dividido pelo número de
+  entregues que têm algum custo conhecido, informando quantas delas têm custo
+  parcial e quantas entregues ficaram de fora por não ter custo nenhum; à parte, o
+  custo das prontas não confirmadas e o das não entregues.
+- Issues só do ledger, sem nenhum registro: listadas à parte, com o custo do ledger
+  (indisponível no Codex), com revisão local e CI como `sem registro`. Ficam fora
+  das médias e dos totais do diário.
+- Detecções por issue: revisão local (vereditos e bloqueantes no Codex; no Claude,
+  número de pareceres, sem contagem), CI (checks falhos por SHA) e revisão no PR
+  (rodada, veredito, bloqueantes, SHA, do `review` do ledger ou pendente). `--issue
+  N` filtra e mostra também os textos dos achados das três fontes e o caminho do
+  log.
 
 ### Experimento
 
@@ -112,9 +144,13 @@ Codex; mudar o schema 2, o `summary` ou o `watch`.
 
 ## Testes
 
-- Unitários: extração de tokens/custo de logs Claude e Codex sintéticos, com e
-  sem evento final; subagentes; agregação (indisponível, média por entregue,
-  bloqueadas, `id` repetido, ledger anterior ao diário).
+- Unitários: extração de tokens e custo de logs Claude e Codex sintéticos, com e
+  sem evento final; regra de descrição dos subagentes com os exemplos acima;
+  agregação (indisponível, média misturando entrega Claude e Codex, bloqueadas,
+  `id` repetido, linha ilegível, issue que atravessa a atualização, ledger
+  arquivado e de estado `--issue`).
 - Fluxo (`test-workflow.py`), nos dois harnesses: após uma entrega, `usage` mostra
-  as fases; retomada do Codex não duplica chamadas em cache; tentativa bloqueada
+  as fases, com `planning` e `implement` separados no Codex e os achados da revisão
+  no PR; uma issue `ready` aparece como não confirmada e vira entregue quando o PR
+  está mergeado; limite de uso (429) fica registrado; retomada do Codex não duplica chamadas em cache; tentativa bloqueada
   entra no total; CI vermelho aparece nas detecções.
