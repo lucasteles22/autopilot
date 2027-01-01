@@ -164,7 +164,7 @@ fn append_and_read() {
 
 **Files:**
 - Modify: `crates/autopilot-core/src/claude.rs` (`run`, `execute`, `cli`), `codex.rs` (`ask`, `run`, `review`, `fix`, `Step`), `controller.rs` (`phase`, `ci`)
-- Modify: `tests/contract/fixtures/autopilot-fake.py`, `tests/contract/test-workflow.py`
+- Modify: `tests/contract/fixtures/autopilot-fake.py`, `tests/contract/test-workflow.py`, `crates/autopilot-core/src/usage.rs` (`pub fn outcome(interrupted: bool, failed: bool, verdict: Option<&str>, blocked: bool) -> String`)
 
 **Interfaces:**
 - Consumes: Task 1.
@@ -175,16 +175,18 @@ fn append_and_read() {
 Regras:
 - `run` do controlador: `{key: self.key, started_at: store.load(self.key)["started_at"]}`. `autopilot phase` avulso: `null`. `repo` é o `dono/repo` do origin (nunca a chave).
 - Só grava se o processo do modelo foi disparado (`Refused` e falhas anteriores não gravam).
+- **Interrupção:** o cancelamento volta como `Err` de `proc::Run::output`, e hoje `claude.rs` (`out?.code`) e `codex.rs` (`.output()?`) saem ali. Guardar o `Result`, gravar a linha (`result: interrupted`, `counted: false`) e só então propagar o `Err`. O mesmo vale para qualquer `?` entre o disparo do modelo e a gravação.
+- Fase `planning` do Codex cujo JSON traz `human_decision` não nulo: `blocked`.
 - `counted`: Claude `true` quando `execute` devolve linha (inclusive `Blocked`), `false` em `Halt::Stop` (429, interrupção, consulta ao GitHub). Codex: `true` se `ask` teve resposta.
 - `result`, primeira regra que valer: `interrupted`; `error` (código ≠ 0, timeout, 429, `Stop`, sem resposta final); veredito; `blocked`; `ok`. Fase Claude que respondeu sem `AUTOPILOT_RESULT` = `blocked`.
 - Claude: `cost_usd`/`tokens` de `claude_totals` (nunca o `0` da linha de bloqueio). `stage` = `phase`. `subagents` em `deliver` e `fix`.
-- Claude `review` com linha `ok`: `gh api repos/<repo>/pulls/<n>/reviews --paginate`; os `id` que já existiam são anotados antes da chamada ao modelo; depois, entre as novas com `commit_id == sha` e `### Achados` no corpo, a última → `findings`. `blocking` vem do marcador do revisor. `url` = URL do PR. Qualquer falha: sem os campos.
+- Claude `review` com linha `ok`: `gh api repos/<repo>/pulls/<n>/reviews --paginate`; os `id` que já existiam são os de `reviews` no contexto que `write_context` já lê antes do modelo (`trust::pr_context(url)`, devolvido junto com o caminho), sem consulta nova; depois, entre as novas com `commit_id == sha` e `### Achados` no corpo, a última → `findings`. `blocking` vem do marcador do revisor. `url` = URL do PR. Qualquer falha: sem os campos.
 - Codex: `stage` por `(phase, role, writable)`: `("review",..)`→`review`; `("fix",..)`→`fix`; `(_, "critic", _)`→`critic`; `(_, "review", _)`→`local-review`; `(_, "dev", true)`→`implement`; senão `planning`. Tokens do trecho do log acrescentado pela chamada (offset antes de rodar). `cost_usd: null`. `model` = `codex:<modelo|default>`.
 - Codex `result`/`findings`: `critic` e `local-review` por `verdict_lines`; `review` pelo JSON (`verdict`, `blocking`, `findings(body)`, `sha`, `pr`); `fix` pela linha `AUTOPILOT_RESULT` (`status`); `implement` pelo JSON `status`; `planning` `ok`. Resposta fora do formato: `error`.
 - CI: em `Triage::Fix`, antes de `save(job, "fix")`, grava `failed = verdict["failed"]`.
 
 - [ ] **Step 1: Fixtures.** Em `autopilot-fake.py`: Claude `result` ganha `modelUsage={"m":dict(inputTokens=10,cacheReadInputTokens=20,cacheCreationInputTokens=5,outputTokens=3)}`; antes dele, na fase `deliver`, emite `tool_use` (`autopilot-critic`, descrição "Critic reviews spec") e (`general-purpose`, "Final code review") com os `task_notification` (`usage.total_tokens` 100/200, `duration_ms` 1000); `pulls/44/reviews` sem `--input` devolve o knob `reviews.json` quando existir; knob `usage-limit` faz o Claude emitir `api_error_status=429` com custo 1.5 e sair 1; knob `exit-code` faz sair com esse código após o `result`.
-- [ ] **Step 2: Testes que falham** em `Workflow` (a fixture do Codex passa a emitir `### Achados\n1. demo`; o knob `reviews.json` só aparece na segunda consulta em diante, para não contar como review anterior: guardar um contador `reviews-calls`):
+- [ ] **Step 2: Testes que falham** em `Workflow` (a fixture do Codex passa a emitir `### Achados\n1. demo`; em `pulls/44/reviews` sem `--input`, a fixture devolve o knob `reviews-old.json` sempre e acrescenta `reviews.json` só depois que `events` tiver `APPROVED` ou `REVISE`, isto é, depois do revisor):
 
 ```python
     def diary(self, kind="call"):
@@ -197,9 +199,12 @@ Regras:
                 self.setUp()
                 self.put("reviews.json", json.dumps([dict(id=7, commit_id=self.env["TEST_SHA"],
                          user=dict(login="maintainer"), body="### Achados\n1. demo\n### O que foi conferido\nx")]))
+                self.put("reviews-old.json", json.dumps([dict(id=6, commit_id=self.env["TEST_SHA"],
+                         user=dict(login="maintainer"), body="### Achados\n1. antigo\n### O que foi conferido\nx")]))
                 self.invoke(provider, "--issue", "31", "--needs-review")
                 rows = self.diary()
                 review = rows[-1]
+                # reviews-old.json (gravada antes da execução, mesmo SHA) nunca é herdada.
                 self.assertEqual((review["phase"], review["result"], review["blocking"]), ("review", "APPROVED", 0))
                 self.assertEqual((review["findings"], review["sha"]), (["1. demo"], self.env["TEST_SHA"]) if provider == "claude"
                                  else (["1. demo"], review["sha"]))
@@ -246,6 +251,28 @@ Regras:
         for stage, times in (("planning", 2), ("critic", 1), ("implement", 1), ("local-review", 1), ("review", 1)):
             self.assertEqual(stages.count(stage), times, stages)
 
+    def test_usage_diary_records_interruption(self):
+        import signal
+        for provider in ("claude", "codex"):
+            with self.subTest(provider):
+                self.setUp()
+                env = dict(self.env, WAIT_AT_DELIVERY="1")
+                process = subprocess.Popen([BIN, "run", "--provider", provider, "--issue", "31"], cwd=self.repo,
+                                           env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + 30
+                while not (self.root/"waiting").exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                process.send_signal(signal.SIGTERM)
+                process.communicate(timeout=30)
+                row = self.diary()[-1]
+                self.assertEqual((row["result"], row["counted"]), ("interrupted", False))
+
+    def test_usage_diary_fix_call(self):
+        (self.root/"revise").touch()
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        [row] = [r for r in self.diary() if r["phase"] == "fix"]
+        self.assertEqual((row["stage"], row["result"], row["counted"]), ("fix", "ok", True))
+
     def test_usage_diary_standalone_phase_has_no_run(self):
         result = subprocess.run([BIN, "phase", "31", "deliver"], cwd=self.repo, env=self.env,
                                 text=True, capture_output=True, timeout=45)
@@ -255,8 +282,21 @@ Regras:
 
 O aviso de falha ao gravar começa com `autopilot: diário de uso`. Se o cenário de CI vermelho ou de `--resume` pedir outro ajuste na fixture, ajuste a fixture, não a asserção de contagem.
 
+Teste unitário da classificação (em `usage.rs`):
+
+```rust
+#[test]
+fn outcome_takes_the_first_rule() {
+    assert_eq!(outcome(true, true, Some("APPROVED"), true), "interrupted");
+    assert_eq!(outcome(false, true, Some("APPROVED"), true), "error");
+    assert_eq!(outcome(false, false, Some("REVISE"), true), "REVISE");
+    assert_eq!(outcome(false, false, None, true), "blocked");
+    assert_eq!(outcome(false, false, None, false), "ok");
+}
+```
+
 - [ ] **Step 3:** `cargo build --locked && AUTOPILOT_BIN=$PWD/target/debug/autopilot python3 tests/contract/test-workflow.py -k usage_diary` → FAIL.
-- [ ] **Step 4:** Implementar. Para `interrupted`, testar unitariamente a função pura de classificação (`fn outcome(interrupted: bool, failed: bool, verdict: Option<&str>, blocked: bool) -> String` em `usage.rs`).
+- [ ] **Step 4:** Implementar.
 - [ ] **Step 5:** Mesmo comando → PASS; `cargo test --locked` e clippy limpos.
 - [ ] **Step 6:** Commit `feat: registra chamadas e CI vermelho no diário (#6)`.
 
@@ -275,7 +315,7 @@ O aviso de falha ao gravar começa com `autopilot: diário de uso`. Se o cenári
 Agregação:
 - `id` repetido conta uma vez; CI com mesmo `(issue, sha)` conta uma vez.
 - Situação: ledger com `merged` → `entregue`; senão PR (ledger/pending) mesclado → `entregue`; senão última linha por `at`: `ready` → `pronta (merge não confirmado)`, `blocked` → `bloqueada`, `skipped` → `pulada`; sem linha: `em andamento`, ou `avulsa` se todos os registros têm `run: null`.
-- Conciliação por par (estado = `repo`+`started_at`, issue): custo do estado = linha do ledger, senão `pending`; abate os registros `counted` com `run` igual; diferença > 0,005 entra uma vez como `sem detalhe (ledger)`. Par com `models` não vazio e nenhum registro do seu `run`, em issue que tem registros → custo parcial.
+- Conciliação por par (estado = `repo`+`started_at`, issue): custo do estado = linha do ledger, senão `pending`; abate os registros `counted` com `run` igual; diferença > 0,005 entra uma vez como `sem detalhe (ledger)`. Par com `models` não vazio e nenhum registro do seu `run`, em issue que tem registros → custo parcial: cada par desses soma 1 ao `N` de `(+N sem custo)` da linha da issue e põe a issue em `K com custo parcial`. Registro com `cost_usd: null` também soma 1.
 - Issue sem nenhum registro: seção `Só no ledger (sem registro no diário)`, custo do ledger (Codex: `indisponível`), revisão local e CI `sem registro`, subtotal próprio, fora das médias e totais.
 
 Texto:
@@ -284,6 +324,7 @@ Texto:
 - Detecções: `  revisão local:` (Codex: veredito e bloqueantes por chamada; Claude: `N parecer(es), sem contagem`), `  CI:` (`sha12: nomes` ou `nenhum registro`), `  revisão no PR:` (do `review` do ledger/pending: `rodada R VEREDITO, B bloqueante(s), sha12`). `achados indisponíveis (URL)` quando o registro `review` com resultado de veredito não tem `findings`.
 - Totais: `Custo conhecido (issues com diário)`, `Média por issue entregue` (entregues com algum custo conhecido; informa `K com custo parcial` e `M sem custo, fora da média`), `Prontas não confirmadas`, `Não entregues`.
 - Rodapé: `Claude não separa planejamento e implementação.` e `CI verde, falha de infraestrutura e CI não alcançado não geram registro.`; `N linha(s) ilegível(is) pulada(s)` se houver.
+- Sem diário e sem estado: `Sem registros para dono/repo.` e saída 0.
 - `--issue N`: só a issue, com os textos dos achados das três fontes e `log:` de cada chamada. Sem dados: `Sem registro para a issue N.`
 - Argumento desconhecido, repo inválido ou `--issue` não inteiro positivo: `Stop::with(64, uso)`.
 
@@ -389,6 +430,18 @@ fn ready_and_ledger_only() {
     assert!(render(&records, 0, &states, &|_| false, Some(99)).contains("Sem registro para a issue 99."));
 }
 
+#[test]
+fn partial_cost_and_ci_once() {
+    let records = [call("a", 1, "o/r", json!(2.0), true), call("b", 1, "o/r", Value::Null, true),
+                   json!({"kind": "ci", "id": "x", "repo": "o/r", "issue": 1, "sha": "aaaaaaaaaaaaaaaa", "failed": ["tests"]}),
+                   json!({"kind": "ci", "id": "y", "repo": "o/r", "issue": 1, "sha": "aaaaaaaaaaaaaaaa", "failed": ["tests"]})];
+    let out = show(&records, &[state("o/r", vec![row(1, "merged", 2.0)], Value::Null)]);
+    assert!(out.contains("#1 · entregue · US$ 2.00 (+1 sem custo)"), "{out}");
+    assert!(out.contains("1 com custo parcial"), "{out}");
+    assert_eq!(out.matches("aaaaaaaaaaaa: tests").count(), 1, "{out}");
+    assert!(out.contains("revisão local:"), "{out}");
+}
+
 fn total_only_diary(out: &str) {
     assert!(out.contains("Custo conhecido (issues com diário): US$ 1.00"), "{out}");
 }
@@ -419,6 +472,13 @@ fn total_only_diary(out: &str) {
                 self.assertIn("#31 · entregue", self.usage())
                 if provider == "codex":
                     self.assertIn("1. demo", self.usage("--issue", "31"))
+        self.setUp()
+        self.assertIn("Sem registros para fixture/demo.", self.usage())
+        # Duas execuções: o estado da primeira é arquivado e continua contando.
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        self.assertTrue(list(self.state.glob("fixture-demo-issue-31.*.json")))
+        self.assertNotIn("sem detalhe", self.usage())
         self.usage("--issue", "x", rc=64)
         self.usage("sem-barra", rc=64)
 
