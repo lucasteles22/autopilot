@@ -53,16 +53,25 @@ no mesmo arquivo. O relatório pula linha ilegível e informa quantas pulou.
 - `kind: "call"`: `id` (único), `at`, `issue`, `phase` (`deliver`, `fix`,
   `review`), `stage`, `provider`, `model`, `duration_s`, `result`, `cost_usd`
   (`null` = indisponível), `tokens` `{input, cached, output}` ou `null`, `log`,
-  e, quando há parecer, `findings` (linhas) e `blocking`.
+  e, quando há parecer, `findings` (linhas) e `blocking`. Mais dois campos de
+  conciliação: `run` e `counted`.
+- `run`: identidade do estado que despachou a chamada, `{key, started_at}` (os
+  campos `repo` e `started_at` do arquivo de estado, que acompanham o arquivamento).
+  `null` em `autopilot phase` avulso, que não tem ledger.
+- `counted`: `true` quando o custo voltou ao controlador na linha da fase, inclusive
+  em bloqueio (código diferente de 0, sem marcador, sem resposta, timeout); `false`
+  quando a chamada terminou em erro do laço ou interrupção (429, sinal, falha ao
+  consultar o GitHub). Não se deduz de `result`.
 - `stage`: no Codex, `planning` (escopo, spec e plano: papel `dev` sem escrita),
   `implement` (papel `dev` com escrita na fase `deliver`), `critic`,
   `local-review`, `fix` e `review`. No Claude, `deliver`, `fix` e `review`:
   planejamento e implementação acontecem na mesma sessão e não são separáveis, e o
   relatório diz isso. `input` dos tokens inclui leitura e criação de cache;
   `cached` é só a leitura.
-- `result`: veredito (`APPROVED`, `REVISE`, `REJECT`), `ok`, `blocked`, `error`
-  (processo falhou, estourou o tempo, limite de uso, sem resposta) ou
-  `interrupted`.
+- `result`, na primeira regra que valer: `interrupted`; `error` (processo saiu com
+  código diferente de 0, estourou o tempo, limite de uso, morreu sem resposta);
+  veredito (`APPROVED`, `REVISE`, `REJECT`); `blocked` (a fase respondeu e o
+  resultado é bloqueio, inclusive sem `AUTOPILOT_RESULT`); `ok`.
 - `subagents` (só Claude, fases `deliver` e `fix`): crítico (`autopilot-critic`)
   e revisão local, com `duration_ms` e `tokens_total` do
   `task_notification` (ou `null`), veredito e achados do crítico, e o texto do
@@ -76,7 +85,9 @@ no mesmo arquivo. O relatório pula linha ilegível e informa quantas pulou.
 - Chamadas `review` guardam também `pr`, `sha` e os achados da revisão no PR: a
   seção `### Achados` do corpo da review. No Codex ela vem da própria resposta. No
   Claude o controlador lê, depois da chamada, a review publicada naquele SHA
-  (`gh api .../reviews`, só leitura, melhor esforço). Sem ela, o relatório diz
+  (`gh api .../reviews`, só leitura, melhor esforço): a mais recente daquele SHA
+  publicada depois do início da chamada, para não herdar a da rodada anterior. Sem
+  ela, o relatório diz
   `achados indisponíveis` e mostra a URL do PR.
 - `kind: "ci"`: `id`, `at`, `issue`, `sha`, `failed` (nomes dos checks), gravado
   quando a triagem do CI decide corrigir. CI verde, falha de infraestrutura e CI não
@@ -109,20 +120,26 @@ Não grava nada. Sai 64 em argumento inválido.
   na fase, com custo indisponível.
 - Custo com parte desconhecida aparece como `US$ X (+N sem custo)`; sem nada
   conhecido, `indisponível`. Nunca `0` no lugar de desconhecido.
-- Tentativas anteriores ao diário: cada tentativa (linha do ledger ou `pending`)
-  cobre os registros da issue entre a linha anterior e a dela. Se o custo da
-  tentativa supera o custo dos registros dessa janela com resultado diferente de
-  `error` e `interrupted` (que o ledger nunca soma), a diferença entra uma vez como
-  `sem detalhe (ledger)`. Tentativa com modelo e sem nenhum registro (caso do
-  Codex, sem custo no ledger) marca a issue como parcial.
-- Totais: custo conhecido de tudo; média por issue entregue = custo conhecido das
+- Tentativas anteriores ao diário: a conciliação é por estado, sem janelas de
+  tempo. A fila de um estado não repete issue, então cada par (estado, issue) tem no
+  máximo um custo: o da linha do ledger ou, sem ela, o do `pending`. Comparam-se com
+  ele os registros da mesma issue, com `run` igual ao estado e `counted`. Se o custo
+  do estado for maior que a soma deles, a diferença entra uma vez como
+  `sem detalhe (ledger)`; se não for, nada é somado. Registros `counted: false` ou
+  de outro `run` nunca abatem. Par com modelo no ledger ou `pending` e sem nenhum
+  registro do seu `run` (caso do Codex, sem custo no ledger) marca a issue como
+  parcial, se ela tiver registros de outros.
+  Limite: se o laço parar entre receber o custo e gravá-lo (queda, resultado
+  inválido), o registro fica e o ledger não o tem; a diferença de uma tentativa
+  anterior ao diário no mesmo estado pode então sair menor.
+- Totais: custo conhecido das issues com registro no diário; média por issue entregue = custo conhecido das
   entregues (todas as tentativas, inclusive bloqueadas) dividido pelo número de
   entregues que têm algum custo conhecido, informando quantas delas têm custo
   parcial e quantas entregues ficaram de fora por não ter custo nenhum; à parte, o
   custo das prontas não confirmadas e o das não entregues.
 - Issues só do ledger, sem nenhum registro: listadas à parte, com o custo do ledger
   (indisponível no Codex), com revisão local e CI como `sem registro`. Ficam fora
-  das médias e dos totais do diário.
+  das médias e dos totais do diário e têm subtotal próprio.
 - Detecções por issue: revisão local (vereditos e bloqueantes no Codex; no Claude,
   número de pareceres, sem contagem), CI (checks falhos por SHA) e revisão no PR
   (rodada, veredito, bloqueantes, SHA, do `review` do ledger ou pendente). `--issue
@@ -148,7 +165,10 @@ Codex; mudar o schema 2, o `summary` ou o `watch`.
   sem evento final; regra de descrição dos subagentes com os exemplos acima;
   agregação (indisponível, média misturando entrega Claude e Codex, bloqueadas,
   `id` repetido, linha ilegível, issue que atravessa a atualização, ledger
-  arquivado e de estado `--issue`).
+  arquivado e de estado `--issue`); conciliação: fase Claude com código diferente
+  de 0 e `total_cost_usd` conta uma vez, 429 com custo conta uma vez, fila parada
+  com `pending` e concluída por `--issue` (o `--resume` posterior não dobra), estado
+  com `pending` arquivado por `--reset`.
 - Fluxo (`test-workflow.py`), nos dois harnesses: após uma entrega, `usage` mostra
   as fases, com `planning` e `implement` separados no Codex e os achados da revisão
   no PR; uma issue `ready` aparece como não confirmada e vira entregue quando o PR
