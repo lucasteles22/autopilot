@@ -19,6 +19,23 @@ pub struct Run {
     pub started_at: String,
 }
 
+/// Classe da chamada: vale a primeira regra.
+pub fn outcome(interrupted: bool, failed: bool, verdict: Option<&str>, blocked: bool) -> String {
+    match verdict {
+        _ if interrupted => "interrupted",
+        _ if failed => "error",
+        Some(verdict) => verdict,
+        None if blocked => "blocked",
+        None => "ok",
+    }
+    .to_string()
+}
+
+/// Campo `run` da linha; nulo na fase avulsa, que não tem ledger.
+pub fn run_value(run: Option<&Run>) -> Value {
+    run.map_or(Value::Null, |run| json!({"key": run.key, "started_at": run.started_at}))
+}
+
 pub fn path(store: &Store, repo: &str) -> PathBuf {
     store.dir.join("usage").join(format!("{}.jsonl", slug(repo)))
 }
@@ -46,7 +63,7 @@ pub fn append(store: &Store, repo: &str, mut record: Value) {
             file.write_all(format!("{start}{line}").as_bytes())
         });
     if let Err(error) = written {
-        eprintln!("aviso: diário de uso não gravado em {}: {error}", path.display());
+        eprintln!("autopilot: diário de uso não gravado em {}: {error}", path.display());
     }
 }
 
@@ -55,7 +72,7 @@ pub fn read(store: &Store, repo: &str) -> (Vec<Value>, usize) {
     let path = path(store, repo);
     let bytes = std::fs::read(&path).unwrap_or_else(|error| {
         if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("aviso: diário de uso ilegível em {}: {error}", path.display());
+            eprintln!("autopilot: diário de uso ilegível em {}: {error}", path.display());
         }
         Vec::new()
     });
@@ -368,6 +385,15 @@ mod tests {
         // Diretório impossível (um arquivo no caminho): sem pânico.
         append(&Store { dir: path(&store, "a/b-c") }, "a/b", json!({}));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn outcome_takes_the_first_rule() {
+        assert_eq!(outcome(true, true, Some("APPROVED"), true), "interrupted");
+        assert_eq!(outcome(false, true, Some("APPROVED"), true), "error");
+        assert_eq!(outcome(false, false, Some("REVISE"), true), "REVISE");
+        assert_eq!(outcome(false, false, None, true), "blocked");
+        assert_eq!(outcome(false, false, None, false), "ok");
     }
 
     #[test]

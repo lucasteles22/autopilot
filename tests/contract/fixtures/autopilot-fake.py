@@ -234,7 +234,13 @@ if client == "gh":
         elif path == "graphql":
             print(json.dumps(dict(data=dict(repository=dict(issue=dict(lastEditedAt=knob("edited") or None))))))
         elif "--input" not in args:
-            print(json.dumps(next((v for k, v in threads.items() if path.endswith(k)), [])))
+            found = next((v for k, v in threads.items() if path.endswith(k)), [])
+            if path.endswith("pulls/44/reviews"):
+                # A review nova só existe depois que o revisor rodou.
+                found = found + json.loads(knob("reviews-old.json", "[]"))
+                if {"APPROVED", "REVISE"} & set(knob("events").splitlines()):
+                    found = found + json.loads(knob("reviews.json", "[]"))
+            print(json.dumps(found))
         else:
             data = json.load(sys.stdin)
             if "/statuses/" in args[1]:
@@ -265,7 +271,7 @@ if prompt.startswith("ROUND:"):
     if not codex and not revise:
         (root/"approved").touch()
     result = dict(status="ok", sha=sha, verdict=verdict, blocking=int(revise), comments=[], replies=[],
-                  body=f"**Veredito: {verdict}**\n### Achados\ndemo\n### O que foi conferido\ndemo")
+                  body=f"**Veredito: {verdict}**\n### Achados\n1. demo\n### O que foi conferido\ndemo")
     if (root/"wrong-sha").exists():
         result["sha"] = "f"*40
     answer = ("" if codex else "AUTOPILOT_RESULT: ")+json.dumps(result)
@@ -331,6 +337,15 @@ else:
         sys.exit(1)
     fix = (root/"open").exists()
     event("fix" if fix else "deliver")
+    if not codex and not fix:
+        # Crítico e revisão local despachados pela sessão, como no stream-json.
+        for key, kind, description, total in (("t1", "autopilot-critic", "Critic reviews spec", 100),
+                                              ("t2", "general-purpose", "Final code review", 200)):
+            call = dict(type="tool_use", id=key, name="Agent",
+                        input=dict(description=description, subagent_type=kind))
+            print(json.dumps(dict(type="assistant", message=dict(content=[call]))))
+            print(json.dumps(dict(type="system", subtype="task_notification", tool_use_id=key,
+                                  usage=dict(total_tokens=total, duration_ms=1000))))
     if fix:
         assert "--address-review" in prompt
         if codex:
@@ -343,4 +358,10 @@ if codex:
     Path(args[args.index("--output-last-message")+1]).write_text(answer)
     print(json.dumps(dict(type="turn.completed", usage=dict(input_tokens=50, output_tokens=4))))
 else:
-    print(json.dumps(dict(type="result", result=answer, total_cost_usd=1.5)))
+    used = dict(inputTokens=10, cacheReadInputTokens=20, cacheCreationInputTokens=5, outputTokens=3)
+    done = dict(type="result", result=answer, total_cost_usd=1.5, modelUsage=dict(m=used))
+    if knob("usage-limit"):
+        print(json.dumps(dict(done, api_error_status=429)))
+        sys.exit(1)
+    print(json.dumps(done))
+    sys.exit(int(knob("exit-code", "0")))

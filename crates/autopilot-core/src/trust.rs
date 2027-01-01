@@ -125,6 +125,16 @@ pub fn pr_context(url: &str) -> Res<Value> {
     }))
 }
 
+/// A última review de `repo#number` que passa em `wanted` e é de quem tem
+/// escrita, o mesmo filtro de `pr_context`.
+pub fn latest_review(repo: &str, number: u64, wanted: impl Fn(&Value) -> bool) -> Res<Option<Value>> {
+    let path = format!("repos/{repo}/pulls/{number}/reviews");
+    let mut items = pages(&proc::gh().args(["api", &path, "--paginate"]).read()?)?;
+    // Filtra antes: só consulta a permissão de quem importa.
+    items.retain(|item| wanted(item));
+    Ok(Trust::default().written_by_writers(&items, "user")?.pop())
+}
+
 /// Como aprovar, para mensagens de erro.
 pub fn refusal(issue: i64, reason: &str) -> String {
     format!(

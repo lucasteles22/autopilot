@@ -60,6 +60,103 @@ class Workflow(unittest.TestCase):
     def prompts(self):
         return [json.loads(line) for line in (self.root/"prompts").read_text().splitlines()]
 
+    def diary(self, kind="call"):
+        lines = (self.state/"usage"/"fixture-demo.jsonl").read_text().splitlines()
+        return [r for r in map(json.loads, lines) if r["kind"] == kind]
+
+    def test_usage_diary_records_calls(self):
+        for provider in ("claude", "codex"):
+            with self.subTest(provider):
+                self.setUp()
+                self.put("reviews.json", json.dumps([dict(id=7, commit_id=self.env["TEST_SHA"],
+                         user=dict(login="maintainer"), body="### Achados\n1. demo\n### O que foi conferido\nx")]))
+                self.put("reviews-old.json", json.dumps([dict(id=6, commit_id=self.env["TEST_SHA"],
+                         user=dict(login="maintainer"), body="### Achados\n1. antigo\n### O que foi conferido\nx")]))
+                self.invoke(provider, "--issue", "31", "--needs-review")
+                rows = self.diary()
+                review = rows[-1]
+                # reviews-old.json (gravada antes da execução, mesmo SHA) nunca é herdada.
+                self.assertEqual((review["phase"], review["result"], review["blocking"]), ("review", "APPROVED", 0))
+                self.assertEqual((review["findings"], review["sha"]), (["1. demo"], self.env["TEST_SHA"]) if provider == "claude"
+                                 else (["1. demo"], review["sha"]))
+                self.assertTrue(all(r["run"]["key"] == "fixture/demo@issue-31" and r["counted"] for r in rows))
+                if provider == "claude":
+                    self.assertEqual([r["phase"] for r in rows], ["deliver", "review"])
+                    self.assertEqual([r["cost_usd"] for r in rows], [1.5, 1.5])
+                    self.assertEqual(rows[0]["tokens"], dict(input=35, cached=20, output=3))
+                    self.assertEqual([s["kind"] for s in rows[0]["subagents"]], ["critic", "local-review"])
+                else:
+                    self.assertEqual([r["stage"] for r in rows],
+                                     ["planning", "planning", "critic", "implement", "local-review", "review"])
+                    self.assertTrue(all(r["cost_usd"] is None and r["tokens"]["input"] == 50 for r in rows))
+
+    def test_usage_diary_limits_and_errors(self):
+        for knob_name, counted in (("usage-limit", False), ("exit-code", True)):
+            with self.subTest(knob_name):
+                self.setUp()
+                self.put(knob_name, "1")
+                self.invoke("claude", "--issue", "31", rc=3 if knob_name == "usage-limit" else 0)
+                [row] = self.diary()
+                self.assertEqual((row["result"], row["counted"], row["cost_usd"]), ("error", counted, 1.5))
+
+    def test_usage_diary_records_red_ci(self):
+        self.put("ci.json", json.dumps(dict(mode="never", runs={}, checks=[
+            dict(name="tests", run=5, conclusion="FAILURE", annotations=["assert failed"])])))
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        [row] = self.diary("ci")
+        self.assertEqual((row["failed"], row["issue"]), (["tests"], 31))
+
+    def test_usage_diary_failure_is_harmless(self):
+        self.state.mkdir()
+        (self.state/"usage").write_text("arquivo no lugar do diretório")
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        self.assertEqual(self.ledger()["status"], "ready")
+        self.assertIn("diário de uso", self.stderr)
+
+    def test_usage_diary_resume_does_not_repeat_cached_calls(self):
+        (self.root/"publication-interrupt").touch()
+        self.invoke("codex", "--issue", "31", "--needs-review", rc=3)
+        (self.root/"publication-interrupt").unlink()
+        self.invoke("codex", "--issue", "31", "--resume", "--needs-review")
+        stages = [r["stage"] for r in self.diary()]
+        for stage, times in (("planning", 2), ("critic", 1), ("implement", 1), ("local-review", 1), ("review", 1)):
+            self.assertEqual(stages.count(stage), times, stages)
+
+    def test_usage_diary_records_interruption(self):
+        import signal
+        for provider in ("claude", "codex"):
+            with self.subTest(provider):
+                self.setUp()
+                env = dict(self.env, WAIT_AT_DELIVERY="1")
+                process = subprocess.Popen([BIN, "run", "--provider", provider, "--issue", "31"], cwd=self.repo,
+                                           env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + 30
+                while not (self.root/"waiting").exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                process.send_signal(signal.SIGTERM)
+                process.communicate(timeout=30)
+                row = self.diary()[-1]
+                self.assertEqual((row["result"], row["counted"]), ("interrupted", False))
+
+    def test_usage_diary_fix_call(self):
+        (self.root/"revise").touch()
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        [row] = [r for r in self.diary() if r["phase"] == "fix"]
+        self.assertEqual((row["stage"], row["result"], row["counted"]), ("fix", "ok", True))
+
+    def test_usage_diary_standalone_phase_has_no_run(self):
+        result = subprocess.run([BIN, "phase", "31", "deliver"], cwd=self.repo, env=self.env,
+                                text=True, capture_output=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(self.diary()[0]["run"])
+
+    def test_usage_diary_rejected_local_review(self):
+        (self.root/"reject-code").touch()
+        self.invoke("codex", "--issue", "31")
+        row = self.diary()[-1]
+        self.assertEqual((row["stage"], row["result"], row["blocking"]), ("local-review", "REJECT", 1))
+        self.assertEqual(row["findings"], ["- Regressão: não publicar."])
+
     def test_third_party_comments_never_reach_the_prompt(self):
         for provider in ("claude", "codex"):
             with self.subTest(provider):
