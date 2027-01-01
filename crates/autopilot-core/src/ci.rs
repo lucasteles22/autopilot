@@ -250,6 +250,53 @@ pub fn triage(repo: &str, info: &Value, reruns: &[Value]) -> Res<Triage> {
     })
 }
 
+/// Fim do log: até 60 linhas e 4000 caracteres.
+fn log_tail(log: &str) -> String {
+    let lines: Vec<_> = log.lines().collect();
+    let tail = lines[lines.len().saturating_sub(60)..].join("\n");
+    let skip = tail.chars().count().saturating_sub(4000);
+    tail.chars().skip(skip).collect()
+}
+
+/// Nomes, anotações e logs dos checks falhos (até 10), para a fase `fix`.
+/// Conteúdo não confiável. O que não puder ser lido fica vazio; `Err` só em
+/// cancelamento.
+pub fn evidence(repo: &str, pr: &str) -> Res<Value> {
+    let out = proc::gh().args(["pr", "view", pr, "--json", "statusCheckRollup"]).output()?;
+    let info: Value = out.ok().then(|| serde_json::from_str(&out.stdout).ok()).flatten().unwrap_or_default();
+    let mut found = Vec::new();
+    for check in failed_checks(&info).into_iter().take(10) {
+        let status = check["__typename"] == "StatusContext";
+        let (mut attempt, mut notes, mut log) = (Value::Null, Vec::new(), String::new());
+        if let Some((run, job)) = actions_ids(repo, check) {
+            match run_info(repo, run) {
+                Ok(state) => attempt = state["run_attempt"].clone(),
+                Err(e) if e.interrupted() => return Err(e),
+                Err(_) => {}
+            }
+            match annotations(repo, job) {
+                Ok(messages) => notes = messages,
+                Err(e) if e.interrupted() => return Err(e),
+                Err(_) => {}
+            }
+            let (run, job) = (run.to_string(), job.to_string());
+            let out = proc::gh().args(["run", "view", &run, "--job", &job, "--log-failed"]).output()?;
+            if out.ok() {
+                log = log_tail(&out.stdout);
+            }
+        }
+        found.push(json!({
+            "name": check_name(check),
+            "conclusion": text(check, if status { "state" } else { "conclusion" }),
+            "url": text(check, if status { "targetUrl" } else { "detailsUrl" }),
+            "run_attempt": attempt,
+            "annotations": notes,
+            "log": log,
+        }));
+    }
+    Ok(Value::Array(found))
+}
+
 pub fn cli(args: &[String]) -> Res<i32> {
     let pr = args
         .first()
@@ -281,6 +328,17 @@ mod tests {
         ] {
             assert!(!infra_message(no), "{no}");
         }
+    }
+
+    #[test]
+    fn log_tail_keeps_the_end() {
+        let lines: String = (1..=100).map(|n| format!("linha {n}\n")).collect();
+        let tail = log_tail(&lines);
+        assert_eq!(tail.lines().count(), 60);
+        assert!(tail.starts_with("linha 41\n") && tail.ends_with("linha 100"));
+        let long = log_tail(&format!("{}fim", "é日".repeat(5000)));
+        assert_eq!(long.chars().count(), 4000);
+        assert!(long.ends_with("fim"));
     }
 
     #[test]

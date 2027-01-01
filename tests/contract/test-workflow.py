@@ -600,6 +600,35 @@ class Workflow(unittest.TestCase):
                 self.assertIn("fix", self.trace())
                 self.assertNotIn("rerun", self.trace())
 
+    def assert_evidence(self, prompt):
+        check = json.loads(prompt["context"])["ci"][0]
+        self.assertEqual((check["name"], check["conclusion"], check["run_attempt"]), ("tests", "FAILURE", 1))
+        self.assertEqual(check["url"], "https://github.com/fixture/demo/actions/runs/77/job/770")
+        self.assertEqual(check["annotations"], [self.CODE])
+        self.assertIn("LOG-LINE", check["log"])
+
+    def test_fix_context_carries_checks_and_log(self):
+        for provider in ("claude", "codex"):
+            with self.subTest(provider):
+                self.setUp()
+                self.ci(checks=[self.check(annotations=[self.CODE])])
+                self.invoke(provider, "--issue", "31", "--needs-review")
+                seen = self.prompts()
+                # O prompt de implementação do Codex cita a flag, mas não tem contexto.
+                fix = [s for s in seen if "--address-review" in s["prompt"] and s["context"]]
+                self.assertEqual(len(fix), 1)
+                self.assert_evidence(fix[0])
+                others = [s for s in seen if s["context"] and s not in fix]
+                self.assertFalse([s for s in others if "ci" in json.loads(s["context"])])
+
+    def test_standalone_fix_phase_carries_evidence(self):
+        (self.root/"open").touch()
+        self.ci(checks=[self.check(annotations=[self.CODE])])
+        result = subprocess.run([BIN, "phase", "31", "fix"], cwd=self.repo, env=self.env, text=True,
+                                capture_output=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assert_evidence(self.prompts()[-1])
+
     def test_wrong_sha(self):
         (self.root/"wrong-sha").touch()
         (self.root/"open").touch()

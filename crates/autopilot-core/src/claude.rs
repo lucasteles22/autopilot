@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::ci::env_u64;
+use crate::ci::{self, env_u64};
 use crate::json::{dumps, int, list, num, stream, text};
 use crate::lock::PhaseLock;
 use crate::state::{home, Store};
@@ -196,14 +196,19 @@ impl Phase<'_> {
         }
     }
 
-    /// Grava o contexto filtrado ao lado do log e devolve o caminho.
-    fn write_context(&self, issue: &Value, pr: Option<&str>) -> Res<PathBuf> {
+    /// Grava o contexto filtrado ao lado do log e devolve o caminho. `checks`
+    /// só existe na fase `fix`.
+    fn write_context(&self, issue: &Value, pr: Option<&str>, checks: Option<Value>) -> Res<PathBuf> {
         let pr = match pr {
             Some(url) => trust::pr_context(url).map_err(|e| self.unread(e))?,
             None => Value::Null,
         };
         let path = beside(&self.log, ".context.json");
-        fs::write(&path, dumps(&json!({"issue": issue, "pr": pr})))?;
+        let mut context = json!({"issue": issue, "pr": pr});
+        if let Some(checks) = checks {
+            context["ci"] = checks;
+        }
+        fs::write(&path, dumps(&context))?;
         Ok(path)
     }
 
@@ -218,15 +223,17 @@ impl Phase<'_> {
         let issue = self.issue_context()?;
         let mut sha = String::new();
         let (prompt, context) = match self.name {
-            "deliver" => (format!("/orchestrator {}", self.issue), self.write_context(&issue, None)?),
+            "deliver" => (format!("/orchestrator {}", self.issue), self.write_context(&issue, None, None)?),
             "fix" => {
                 let url = if self.pr.is_empty() { self.open_pr()? } else { self.pr.to_string() };
-                let context = self.write_context(&issue, Some(&url))?;
+                let repo = github::origin_repo().unwrap_or_default();
+                let checks = ci::evidence(&repo, &url)?;
+                let context = self.write_context(&issue, Some(&url), Some(checks))?;
                 (format!("/orchestrator {} --address-review", self.issue), context)
             }
             _ => {
                 let target = self.review_target()?;
-                let context = self.write_context(&issue, Some(&target.url))?;
+                let context = self.write_context(&issue, Some(&target.url), None)?;
                 let prompt = self.review_prompt(&target, &issue, &context);
                 sha = target.sha;
                 (prompt, context)

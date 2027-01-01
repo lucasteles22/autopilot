@@ -62,6 +62,8 @@ assert_contains "Flow 4: última mensagem da thread decide" "$O" "**last** comme
 assert_contains "Flow 4: rerun de infraestrutura" "$O" "gh run rerun <run-id> --failed"
 assert_contains "Flow 4: marca o rerun no PR" "$O" "autopilot: rerun de infraestrutura"
 assert_contains "Flow 4: nunca inventa mudança para infra" "$O" "Never fabricate a code change"
+assert_contains "Flow 4: não repete execução já repetida" "$O" "run_attempt > 1"
+assert_contains "política: não repete execução já repetida" "$P" "run_attempt > 1"
 
 # Contrato: o binário aceita os exemplos de marcador da política. Quebra se um
 # lado mudar sem o outro.

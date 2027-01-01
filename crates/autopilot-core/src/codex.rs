@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::ci::env_u64;
+use crate::ci::{self, env_u64};
 use crate::github::pr_info;
 use crate::json::{dumps, field, int, list, object, sorted, str_field, text};
 use crate::lock::Owner;
@@ -541,7 +541,8 @@ pub fn run(store: &Store, step: &Step) -> Res<Value> {
         if step.name == "fix" {
             let pr = pr_info(repo, issue, step.pr)?;
             let file = PathBuf::from(format!("{}.context.json", log.display()));
-            let filtered = json!({"issue": details, "pr": trust::pr_context(step.pr)?});
+            let checks = ci::evidence(repo, step.pr)?;
+            let filtered = json!({"issue": details, "pr": trust::pr_context(step.pr)?, "ci": checks});
             write_atomic(&file, &dumps(&filtered))?;
             let cwd = workspace(issue, title, Some(&pr))?;
             worktree = Some(cwd.clone());
