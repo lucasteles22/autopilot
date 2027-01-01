@@ -175,6 +175,8 @@ fn append_and_read() {
 Regras:
 - `run` do controlador: `{key: self.key, started_at: store.load(self.key)["started_at"]}`. `autopilot phase` avulso: `null`. `repo` é o `dono/repo` do origin (nunca a chave).
 - Só grava se o processo do modelo foi disparado (`Refused` e falhas anteriores não gravam).
+- A leitura posterior das reviews aplica o mesmo filtro de autor de `trust::pr_context`. Obter o `dono/repo` (`origin_repo`) antes de disparar o modelo: depois do cancelamento nenhum subprocesso novo roda.
+- Testes também: `verdict_lines` unitário; no Codex com `reject-code`, o registro `local-review` tem `result == "REJECT"`, `blocking == 1` e `findings == ["- Regressão: não publicar."]`.
 - **Interrupção:** o cancelamento volta como `Err` de `proc::Run::output`, e hoje `claude.rs` (`out?.code`) e `codex.rs` (`.output()?`) saem ali. Guardar o `Result`, gravar a linha (`result: interrupted`, `counted: false`) e só então propagar o `Err`. O mesmo vale para qualquer `?` entre o disparo do modelo e a gravação.
 - Fase `planning` do Codex cujo JSON traz `human_decision` não nulo: `blocked`.
 - `counted`: Claude `true` quando `execute` devolve linha (inclusive `Blocked`), `false` em `Halt::Stop` (429, interrupção, consulta ao GitHub). Codex: `true` se `ask` teve resposta.
@@ -185,7 +187,7 @@ Regras:
 - Codex `result`/`findings`: `critic` e `local-review` por `verdict_lines`; `review` pelo JSON (`verdict`, `blocking`, `findings(body)`, `sha`, `pr`); `fix` pela linha `AUTOPILOT_RESULT` (`status`); `implement` pelo JSON `status`; `planning` `ok`. Resposta fora do formato: `error`.
 - CI: em `Triage::Fix`, antes de `save(job, "fix")`, grava `failed = verdict["failed"]`.
 
-- [ ] **Step 1: Fixtures.** Em `autopilot-fake.py`: Claude `result` ganha `modelUsage={"m":dict(inputTokens=10,cacheReadInputTokens=20,cacheCreationInputTokens=5,outputTokens=3)}`; antes dele, na fase `deliver`, emite `tool_use` (`autopilot-critic`, descrição "Critic reviews spec") e (`general-purpose`, "Final code review") com os `task_notification` (`usage.total_tokens` 100/200, `duration_ms` 1000); `pulls/44/reviews` sem `--input` devolve o knob `reviews.json` quando existir; knob `usage-limit` faz o Claude emitir `api_error_status=429` com custo 1.5 e sair 1; knob `exit-code` faz sair com esse código após o `result`.
+- [ ] **Step 1: Fixtures.** Em `autopilot-fake.py`: Claude `result` ganha `modelUsage={"m":dict(inputTokens=10,cacheReadInputTokens=20,cacheCreationInputTokens=5,outputTokens=3)}`; antes dele, na fase `deliver`, emite `tool_use` (`autopilot-critic`, descrição "Critic reviews spec") e (`general-purpose`, "Final code review") com os `task_notification` (`usage.total_tokens` 100/200, `duration_ms` 1000); `pulls/44/reviews` sem `--input` segue a regra do Step 2 (`reviews-old.json` sempre; `reviews.json` só depois do evento do revisor); knob `usage-limit` faz o Claude emitir `api_error_status=429` com custo 1.5 e sair 1; knob `exit-code` faz sair com esse código após o `result`.
 - [ ] **Step 2: Testes que falham** em `Workflow` (a fixture do Codex passa a emitir `### Achados\n1. demo`; em `pulls/44/reviews` sem `--input`, a fixture devolve o knob `reviews-old.json` sempre e acrescenta `reviews.json` só depois que `events` tiver `APPROVED` ou `REVISE`, isto é, depois do revisor):
 
 ```python
