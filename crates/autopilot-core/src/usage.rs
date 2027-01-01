@@ -6,7 +6,7 @@ use crate::json::{dumps, int, list, text};
 use crate::state::{now, slug, Store};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 /// Teto do parecer da revisão local guardado no diário, em caracteres.
@@ -31,11 +31,20 @@ pub fn append(store: &Store, repo: &str, mut record: Value) {
         map.entry("at").or_insert_with(|| now().into());
         map.insert("repo".into(), repo.into());
     }
-    // Uma única escrita por linha: a fila e um `--issue` gravam no mesmo arquivo.
     let line = dumps(&record) + "\n";
     let written = std::fs::create_dir_all(store.dir.join("usage"))
-        .and_then(|_| std::fs::OpenOptions::new().append(true).create(true).open(&path))
-        .and_then(|mut file| file.write_all(line.as_bytes()));
+        .and_then(|_| std::fs::OpenOptions::new().read(true).append(true).create(true).open(&path))
+        .and_then(|mut file| {
+            // Depois de um corte, o registro não pode colar na linha incompleta.
+            let mut last = *b"\n";
+            if file.seek(SeekFrom::End(0))? > 0 {
+                file.seek(SeekFrom::End(-1))?;
+                file.read_exact(&mut last)?;
+            }
+            let start = if last == *b"\n" { "" } else { "\n" };
+            // Uma única escrita por linha: a fila e um `--issue` gravam no mesmo arquivo.
+            file.write_all(format!("{start}{line}").as_bytes())
+        });
     if let Err(error) = written {
         eprintln!("aviso: diário de uso não gravado em {}: {error}", path.display());
     }
@@ -75,8 +84,27 @@ fn tokens(input: i64, cached: i64, output: i64) -> Value {
     json!({"input": input, "cached": cached, "output": output})
 }
 
-fn count(usage: &Value, key: &str) -> i64 {
-    int(&usage[key]).unwrap_or(0)
+/// Campo de cache ausente vale 0; os demais são obrigatórios.
+fn cache(usage: &Value, key: &str) -> Option<i64> {
+    if usage[key].is_null() {
+        Some(0)
+    } else {
+        int(&usage[key])
+    }
+}
+
+/// Soma coluna a coluna; `None` sem parcelas, com campo desconhecido ou estouro.
+fn add(parts: impl Iterator<Item = Option<[i64; 3]>>) -> Option<Value> {
+    let mut sum: Option<[i64; 3]> = None;
+    for part in parts {
+        let (total, part) = (sum.unwrap_or_default(), part?);
+        sum = Some([
+            total[0].checked_add(part[0])?,
+            total[1].checked_add(part[1])?,
+            total[2].checked_add(part[2])?,
+        ]);
+    }
+    sum.map(|[input, cached, output]| tokens(input, cached, output))
 }
 
 /// (cost_usd, tokens) do último `result`; nulos sem ele.
@@ -84,27 +112,30 @@ pub fn claude_totals(events: &[Value]) -> (Value, Value) {
     let Some(result) = events.iter().rev().find(|e| e["type"] == "result") else {
         return (Value::Null, Value::Null);
     };
-    let models = result["modelUsage"].as_object().filter(|m| !m.is_empty());
-    let sum = models.map_or(Value::Null, |models| {
-        let total = |key: &str| models.values().map(|m| count(m, key)).sum::<i64>();
-        let cached = total("cacheReadInputTokens");
-        let input = total("inputTokens") + cached + total("cacheCreationInputTokens");
-        tokens(input, cached, total("outputTokens"))
+    let sum = result["modelUsage"].as_object().and_then(|models| {
+        add(models.values().map(|m| {
+            let cached = cache(m, "cacheReadInputTokens")?;
+            let input = int(&m["inputTokens"])?
+                .checked_add(cached)?
+                .checked_add(cache(m, "cacheCreationInputTokens")?)?;
+            Some([input, cached, int(&m["outputTokens"])?])
+        }))
     });
-    (result["total_cost_usd"].clone(), sum)
+    (result["total_cost_usd"].clone(), sum.unwrap_or(Value::Null))
 }
 
 /// Soma dos `turn.completed`; nulo sem nenhum.
 pub fn codex_tokens(chunk: &str) -> Value {
-    let turns: Vec<_> = events(chunk)
-        .into_iter()
-        .filter(|e| e["type"] == "turn.completed" && e["usage"].is_object())
-        .collect();
-    if turns.is_empty() {
-        return Value::Null;
-    }
-    let total = |key: &str| turns.iter().map(|t| count(&t["usage"], key)).sum::<i64>();
-    tokens(total("input_tokens"), total("cached_input_tokens"), total("output_tokens"))
+    let events = events(chunk);
+    let turns = events.iter().filter(|e| e["type"] == "turn.completed").map(|turn| {
+        let usage = &turn["usage"];
+        Some([
+            int(&usage["input_tokens"])?,
+            cache(usage, "cached_input_tokens")?,
+            int(&usage["output_tokens"])?,
+        ])
+    });
+    add(turns).unwrap_or(Value::Null)
 }
 
 pub fn is_local_review(description: &str) -> bool {
@@ -189,20 +220,20 @@ pub fn findings(body: &str) -> Option<Vec<String>> {
     lines.find(|l| l.trim_end() == "### Achados")?;
     let section: Vec<_> = lines.take_while(|l| !l.starts_with("### ")).collect();
     let marker = Regex::new(r"^(\d+[.)]|[-*])\s").unwrap();
-    let marked = section.iter().any(|l| marker.is_match(l));
     let mut items: Vec<String> = Vec::new();
-    let mut open = false;
+    // Antes do primeiro marcador, cada parágrafo é um item.
+    let (mut marked, mut open) = (false, false);
     for line in section {
-        if marked && marker.is_match(line) {
+        if marker.is_match(line) {
             items.push(line.to_string());
-            open = true;
+            (marked, open) = (true, true);
         } else if !marked && line.trim().is_empty() {
             open = false;
         } else if open {
             let item = items.last_mut().expect("há um item aberto");
             item.push('\n');
             item.push_str(line);
-        } else if !marked {
+        } else {
             items.push(line.to_string());
             open = true;
         }
@@ -357,5 +388,52 @@ mod tests {
         let subs = subagents(&format!("aviso\n{}", jsonl(&[critic, local, result])));
         assert_eq!((&subs[0]["kind"], &subs[0]["blocking"]), (&json!("critic"), &Value::Null));
         assert_eq!((&subs[1]["report"], &subs[1]["tokens_total"]), (&json!("ok"), &Value::Null));
+    }
+
+    #[test]
+    fn missing_token_field_is_unknown() {
+        let claude = |usage: Value| claude_totals(&[json!({"type": "result", "modelUsage": {"a": usage}})]).1;
+        assert_eq!(claude(json!({"inputTokens": 1, "outputTokens": 2})), tokens(1, 0, 2));
+        assert_eq!(claude(json!({"inputTokens": 1})), Value::Null);
+        assert_eq!(claude(json!({"inputTokens": "1", "outputTokens": 2})), Value::Null);
+        assert_eq!(
+            claude(json!({"inputTokens": 1, "outputTokens": 2, "cacheReadInputTokens": "x"})),
+            Value::Null
+        );
+        let codex = |turn: Value| codex_tokens(&turn.to_string());
+        let full = json!({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 2}});
+        assert_eq!(codex(full), tokens(1, 0, 2));
+        assert_eq!(codex(json!({"type": "turn.completed", "usage": {"output_tokens": 2}})), Value::Null);
+        assert_eq!(codex(json!({"type": "turn.completed"})), Value::Null);
+    }
+
+    #[test]
+    fn token_overflow_is_unknown() {
+        let max = json!({"inputTokens": i64::MAX, "outputTokens": 1});
+        let done = json!({"type": "result", "modelUsage": {"a": max.clone(), "b": max}});
+        assert_eq!(claude_totals(&[done]).1, Value::Null);
+        let turn = json!({"type": "turn.completed", "usage": {"input_tokens": i64::MAX, "output_tokens": 1}});
+        assert_eq!(codex_tokens(&format!("{turn}\n{turn}\n")), Value::Null);
+    }
+
+    #[test]
+    fn append_after_truncated_line() {
+        let dir = std::env::temp_dir().join(format!("autopilot-usage-{}", crate::codex::unique()));
+        let store = Store { dir: dir.clone() };
+        std::fs::create_dir_all(dir.join("usage")).unwrap();
+        std::fs::write(path(&store, "a/b"), "{cortada").unwrap();
+        append(&store, "a/b", json!({"kind": "call"}));
+        let (records, skipped) = read(&store, "a/b");
+        assert_eq!((records.len(), skipped), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn findings_keeps_paragraphs_before_first_marker() {
+        let body = "### Achados\nSolto em a.rs:3\nsegue.\n\nOutro.\n1. um\n\n   mais\n- dois";
+        assert_eq!(
+            findings(body).unwrap(),
+            ["Solto em a.rs:3\nsegue.", "Outro.", "1. um\n\n   mais", "- dois"]
+        );
     }
 }
