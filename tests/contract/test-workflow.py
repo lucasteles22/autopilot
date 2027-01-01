@@ -430,6 +430,138 @@ class Workflow(unittest.TestCase):
         self.invoke("claude", "--issue", "31", rc=3)
         self.assertFalse(list(self.state.rglob("owner")))
 
+    INFRA = "The hosted runner: GitHub Actions 2 lost communication with the server. Anything"
+    CODE = "Process completed with exit code 1."
+    PLANNING = {"scope", "spec", "plan", "critic", "implement", "local-review", "push"}
+
+    def check(self, name="tests", run=77, conclusion="FAILURE", annotations=(INFRA,)):
+        return dict(name=name, run=run, conclusion=conclusion,
+                    annotations=None if annotations is None else list(annotations))
+
+    def ci(self, mode="once", checks=None, runs=None, **extra):
+        self.put("ci.json", json.dumps(dict(mode=mode, checks=checks or [self.check()], runs=runs or {}, **extra)))
+
+    def steps(self):  # sem o planejamento do Codex
+        return [x for x in self.trace() if x not in self.PLANNING]
+
+    def after_rerun(self):
+        return self.trace()[self.trace().index("rerun"):]
+
+    def pending(self):
+        return json.loads(self.issue_file.read_text())["pending"]
+
+    def assert_blocked(self, *fragments):
+        row = self.ledger()
+        self.assertEqual(row["status"], "blocked", self.stderr)
+        for fragment in fragments:
+            self.assertIn(fragment, row["reason"])
+
+    def test_infra_rerun_once(self):
+        for provider in ("claude", "codex"):
+            with self.subTest(provider):
+                self.setUp()
+                self.ci()
+                self.invoke(provider, "--issue", "31", "--needs-review")
+                self.assertEqual(self.steps(), ["deliver", "rerun", "APPROVED", "ready"])
+                self.assertNotIn("push", self.after_rerun())
+                self.assertTrue(self.ledger()["reruns"][0]["requested"])
+                self.assertIn("autopilot: rerun de infraestrutura — tests (run 77)",
+                              (self.root/"comments").read_text())
+
+    def test_infra_persistent_blocks(self):
+        self.ci("always")
+        self.invoke("claude", "--issue", "31")
+        self.assertEqual(self.trace(), ["deliver", "rerun"])
+        self.assert_blocked("persistente", "https://github.com/fixture/demo/actions/runs/77",
+                            "tests", self.env["TEST_SHA"], "--issue 31")
+
+    def test_infra_attempt_two_without_state_blocks(self):
+        self.ci(runs={"77": dict(attempt=2)})
+        self.invoke("claude", "--issue", "31")
+        self.assertEqual(self.trace(), ["deliver"])
+        self.assert_blocked("persistente")
+
+    def test_infra_one_persistent_run_reruns_none(self):
+        self.ci(checks=[self.check(), self.check("lint", 78)], runs={"77": dict(attempt=2)})
+        self.invoke("claude", "--issue", "31")
+        self.assertEqual(self.trace(), ["deliver"])
+        self.assert_blocked("persistente", "actions/runs/77")
+
+    def test_infra_run_in_progress_waits(self):
+        self.ci(runs={"77": dict(status="in_progress")})
+        self.invoke("claude", "--issue", "31")
+        self.assertEqual(self.trace(), ["deliver"])
+        self.assert_blocked("não concluiu", "actions/runs/77", self.env["TEST_SHA"], "--issue 31")
+
+    def test_infra_resume_does_not_rerun_again(self):
+        # Na segunda variante a anotação já não é legível: continua sendo espera, não fix.
+        for annotations in ([self.INFRA], None):
+            with self.subTest(annotations=annotations):
+                self.setUp()
+                self.ci("stale", interrupt_after_rerun=True)
+                self.invoke("claude", "--issue", "31", rc=3)
+                pending = self.pending()
+                self.assertEqual((pending["step"], pending["reruns"][0]["requested"]), ("ci", True))
+                self.ci("stale", checks=[self.check(annotations=annotations)], runs={"77": dict(attempt=1)})
+                self.invoke("codex", "--issue", "31", "--resume")
+                self.assertEqual(self.trace(), ["deliver", "rerun"])
+                self.assert_blocked("nova tentativa", "actions/runs/77", "--issue 31")
+
+    def test_infra_rerun_refused(self):
+        for error in ("HTTP 403: Resource not accessible", "run 77 cannot be rerun"):
+            with self.subTest(error):
+                self.setUp()
+                self.ci(rerun_error=error)
+                self.invoke("claude", "--issue", "31")
+                self.assertEqual(self.trace(), ["deliver"])
+                self.assert_blocked(error, "actions/runs/77", "--issue 31")
+
+    def test_infra_rerun_transient_failure_resumes(self):
+        for error in ("HTTP 502", "HTTP 403: API rate limit exceeded"):
+            with self.subTest(error):
+                self.setUp()
+                self.ci(rerun_error=error)
+                self.invoke("claude", "--issue", "31", "--needs-review", rc=3)
+                self.assertFalse(self.pending()["reruns"][0]["requested"])
+                self.ci()
+                self.invoke("claude", "--issue", "31", "--resume", "--needs-review")
+                self.assertEqual(self.trace(), ["deliver", "rerun", "APPROVED", "ready"])
+
+    def test_infra_rerun_refused_but_run_moved_on(self):
+        for meanwhile in (dict(attempt=2), dict(status="in_progress")):
+            with self.subTest(meanwhile=meanwhile):
+                self.setUp()
+                self.ci(rerun_error="HTTP 403: already running", meanwhile=meanwhile)
+                self.invoke("claude", "--issue", "31", "--needs-review")
+                self.assertEqual(self.trace(), ["deliver", "APPROVED", "ready"])
+                self.assertEqual(self.ledger()["status"], "ready")
+
+    def test_infra_resume_attempt_two_without_request(self):
+        self.ci(rerun_error="HTTP 502")
+        self.invoke("claude", "--issue", "31", rc=3)
+        self.ci(runs={"77": dict(attempt=2)})
+        self.invoke("claude", "--issue", "31", "--resume")
+        self.assertEqual(self.trace(), ["deliver"])
+        self.assert_blocked("nova tentativa")
+
+    def test_ambiguous_failures_go_to_fix(self):
+        cases = dict(
+            code=[self.check(annotations=[self.CODE])],
+            mixed=[self.check(annotations=[self.INFRA, self.CODE])],
+            timeout=[self.check(conclusion="TIMED_OUT")],
+            startup=[self.check(conclusion="STARTUP_FAILURE", annotations=[])],
+            unreadable=[self.check(annotations=None)],
+            two_checks=[self.check(), self.check("lint", 78, annotations=[self.CODE])],
+            other_sha=[self.check()])
+        for name, checks in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                runs = {"77": dict(sha="f"*40)} if name == "other_sha" else {}
+                self.ci(checks=checks, runs=runs)
+                self.invoke("claude", "--issue", "31", "--needs-review")
+                self.assertIn("fix", self.trace())
+                self.assertNotIn("rerun", self.trace())
+
     def test_wrong_sha(self):
         (self.root/"wrong-sha").touch()
         (self.root/"open").touch()

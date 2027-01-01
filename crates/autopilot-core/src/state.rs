@@ -272,6 +272,9 @@ impl Store {
         if p["planning"].is_string() {
             row["planning"] = p["planning"].clone();
         }
+        if p["reruns"].is_array() {
+            row["reruns"] = p["reruns"].clone();
+        }
         state["pending"] = row;
         self.save(key, &state)
     }
@@ -301,6 +304,10 @@ impl Store {
             return Err(bad(format!("critic precisa ser array em: [{raw}]")));
         }
 
+        if !array("reruns") {
+            return Err(bad(format!("reruns precisa ser array em: [{raw}]")));
+        }
+
         let queue = self.queue(key, &state)?;
         let kept: Vec<Value> = queue.iter().filter(|i| int(&i["n"]) != Some(issue)).cloned().collect();
         let (before, after) = (queue.len(), kept.len());
@@ -326,6 +333,9 @@ impl Store {
         if r["planning"].is_string() {
             row["planning"] = r["planning"].clone();
             row["needs_review"] = or("needs_review", json!(false));
+        }
+        if r["reruns"].is_array() {
+            row["reruns"] = r["reruns"].clone();
         }
         match state["ledger"].as_array_mut() {
             Some(ledger) => ledger.push(row),
@@ -497,6 +507,8 @@ fn pending_problem(p: &Value) -> Option<&'static str> {
         Some("review precisa conter objetos")
     } else if !array("critic") {
         Some("critic precisa ser array")
+    } else if !array("reruns") || list(p, "reruns").iter().any(|r| !r.is_object()) {
+        Some("reruns precisa ser array de objetos")
     } else if truthy(&p["models"]) && !p["models"].is_object() {
         Some("models precisa ser objeto")
     } else {

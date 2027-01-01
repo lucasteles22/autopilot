@@ -1,47 +1,58 @@
 //! Espera o CI do PR terminar e devolve o veredito.
 use std::time::{Duration, Instant};
 
+use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::json::{list, text};
+use crate::json::{self, int, list, text};
 use crate::{platform, proc, Res, Stop};
 
 pub fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
-/// Checks ainda em curso e os que falharam. O status do próprio revisor fica
-/// de fora: um REVISE não pode fazer o CI parecer vermelho.
-fn tally(pr: &Value) -> (usize, usize, Vec<String>) {
-    let name = |c: &Value| c["name"].as_str().or(c["context"].as_str()).unwrap_or("?").to_string();
-    let checks: Vec<_> =
-        list(pr, "statusCheckRollup").iter().filter(|c| name(c) != "autopilot/review").collect();
-    let mut pending = 0;
-    let mut failed = Vec::new();
-    for check in &checks {
-        let context = check["__typename"] == "StatusContext";
-        let (running, success) = if context {
-            let state = text(check, "state");
-            (matches!(state, "PENDING" | "EXPECTED"), state == "SUCCESS")
-        } else {
-            let conclusion = text(check, "conclusion");
-            (check["status"] != "COMPLETED", matches!(conclusion, "SUCCESS" | "SKIPPED" | "NEUTRAL"))
-        };
-        if running {
-            pending += 1;
-        } else if !success {
-            failed.push(name(check));
-        }
+fn check_name(check: &Value) -> &str {
+    check["name"].as_str().or(check["context"].as_str()).unwrap_or("?")
+}
+
+/// O status do próprio revisor fica de fora: um REVISE não pode fazer o CI
+/// parecer vermelho.
+fn checks(pr: &Value) -> impl Iterator<Item = &Value> {
+    list(pr, "statusCheckRollup").iter().filter(|c| check_name(c) != "autopilot/review")
+}
+
+/// (em curso, passou).
+fn check_state(check: &Value) -> (bool, bool) {
+    if check["__typename"] == "StatusContext" {
+        let state = text(check, "state");
+        (matches!(state, "PENDING" | "EXPECTED"), state == "SUCCESS")
+    } else {
+        let conclusion = text(check, "conclusion");
+        (check["status"] != "COMPLETED", matches!(conclusion, "SUCCESS" | "SKIPPED" | "NEUTRAL"))
     }
-    (checks.len(), pending, failed)
+}
+
+pub fn failed_checks(info: &Value) -> Vec<&Value> {
+    checks(info).filter(|c| check_state(c) == (false, false)).collect()
+}
+
+/// Total de checks, os ainda em curso e os nomes dos que falharam.
+fn tally(pr: &Value) -> (usize, usize, Vec<&str>) {
+    let pending = checks(pr).filter(|c| check_state(c).0).count();
+    (checks(pr).count(), pending, failed_checks(pr).into_iter().map(check_name).collect())
 }
 
 /// `{"sha","ci":"green|red|none","failed":[...]}`. Tempo esgotado e falha do
 /// `gh` são erros do laço, nunca bloqueio da issue.
 pub fn wait(pr: &str) -> Res<Value> {
+    Ok(poll(pr)?.0)
+}
+
+/// O veredito de `wait` e a resposta do `gh pr view` que o produziu.
+pub fn poll(pr: &str) -> Res<(Value, Value)> {
     let limit = env_u64("AUTOPILOT_CI_TIMEOUT", 1800);
     let none_after = env_u64("AUTOPILOT_CI_NONE_S", 90);
-    let poll = Duration::from_secs(env_u64("AUTOPILOT_CI_POLL_S", 15));
+    let interval = Duration::from_secs(env_u64("AUTOPILOT_CI_POLL_S", 15));
     let start = Instant::now();
     loop {
         let out = proc::gh().args(["pr", "view", pr, "--json", "headRefOid,statusCheckRollup"]).output()?;
@@ -53,22 +64,187 @@ pub fn wait(pr: &str) -> Res<Value> {
             .filter(Value::is_object)
             .ok_or_else(|| Stop::new("autopilot ci: resposta do gh ilegível — erro do laço, não da issue"))?;
         let (total, pending, failed) = tally(&info);
-        let verdict = |ci: &str| json!({"sha": info["headRefOid"], "ci": ci, "failed": failed});
         let elapsed = start.elapsed().as_secs();
-        if total == 0 {
-            if elapsed >= none_after {
-                return Ok(verdict("none"));
-            }
-        } else if pending == 0 {
-            return Ok(verdict(if failed.is_empty() { "green" } else { "red" }));
+        let ci = if total == 0 {
+            (elapsed >= none_after).then_some("none")
+        } else {
+            (pending == 0).then_some(if failed.is_empty() { "green" } else { "red" })
+        };
+        if let Some(ci) = ci {
+            let verdict = json!({"sha": info["headRefOid"], "ci": ci, "failed": failed});
+            return Ok((verdict, info));
         }
         if elapsed >= limit {
             return Err(Stop::new(format!(
                 "autopilot ci: timeout de {limit}s esperando o CI — erro do laço, não da issue"
             )));
         }
-        platform::sleep(poll)?;
+        platform::sleep(interval)?;
     }
+}
+
+/// (execução, job) de um check do GitHub Actions deste repositório.
+pub fn actions_ids(repo: &str, check: &Value) -> Option<(u64, u64)> {
+    if check["__typename"] != "CheckRun" {
+        return None;
+    }
+    let pattern = format!(r"(?i)^https://github\.com/{}/actions/runs/(\d+)/job/(\d+)$", regex::escape(repo));
+    let found = Regex::new(&pattern).unwrap().captures(text(check, "detailsUrl"))?;
+    Some((found[1].parse().ok()?, found[2].parse().ok()?))
+}
+
+/// Mensagens que o próprio GitHub emite quando a falha é dele. Nunca vêm do
+/// log, que um teste pode imitar.
+pub fn infra_message(message: &str) -> bool {
+    let pattern = concat!(
+        r"^(The (hosted|self-hosted) runner: .+ lost communication with the server",
+        "|The job was not acquired by Runner of type",
+        "|GitHub Actions has encountered an internal error when running your job)",
+    );
+    Regex::new(pattern).unwrap().is_match(message)
+}
+
+/// Mensagens das anotações de nível `failure` do job.
+pub fn annotations(repo: &str, job: u64) -> Res<Vec<String>> {
+    let path = format!("repos/{repo}/check-runs/{job}/annotations");
+    let out = proc::gh().args(["api", &path, "--paginate"]).output()?;
+    // Com --paginate, cada página pode vir como um array próprio.
+    let pages = out.ok().then(|| json::stream(&out.stdout)).flatten();
+    let pages = pages.filter(|p| !p.is_empty() && p.iter().all(Value::is_array));
+    let pages = pages.ok_or_else(|| Stop::new(format!("anotações do job {job} ilegíveis")))?;
+    Ok(pages
+        .iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter(|a| a["annotation_level"] == "failure")
+        .map(|a| text(a, "message").to_string())
+        .collect())
+}
+
+/// `run_attempt`, `status` e `head_sha` de uma execução. Falha é erro do laço.
+pub fn run_info(repo: &str, run: u64) -> Res<Value> {
+    let info = proc::gh().args(["api", &format!("repos/{repo}/actions/runs/{run}")]).json()?;
+    if int(&info["run_attempt"]).is_none() || !info["status"].is_string() || !info["head_sha"].is_string() {
+        return Err(Stop::new(format!("Resposta incompleta sobre a execução {run}.")));
+    }
+    Ok(info)
+}
+
+pub fn run_url(repo: &str, run: u64) -> String {
+    format!("https://github.com/{repo}/actions/runs/{run}")
+}
+
+/// Execução a repetir, com os jobs falhos e os nomes dos checks.
+pub struct Target {
+    pub run: u64,
+    pub jobs: Vec<u64>,
+    pub names: Vec<String>,
+}
+
+pub enum Triage {
+    Fix,
+    /// Motivo de bloqueio se o tempo estourar.
+    Wait(String),
+    Rerun(Vec<Target>),
+    /// Motivo de bloqueio.
+    Stop(String),
+}
+
+/// Registro de repetição desta execução neste SHA.
+pub fn rerun_record(record: &Value, sha: &str, run: u64) -> bool {
+    record["sha"] == sha && record["run"] == run
+}
+
+fn recorded(record: &Value, job: u64) -> bool {
+    list(record, "jobs").iter().any(|j| *j == job)
+}
+
+/// Motivo de bloqueio, sem o comando de retomada, que o controlador acrescenta.
+pub fn infra_reason(head: &str, repo: &str, sha: &str, targets: &[&Target], what: &str) -> String {
+    let names: Vec<_> = targets.iter().flat_map(|t| &t.names).map(String::as_str).collect();
+    let urls: Vec<_> = targets.iter().map(|t| run_url(repo, t.run)).collect();
+    format!(
+        "{head}: {} em {} (SHA {sha}), {what}. Confira o status do GitHub Actions e se o job \
+         esgota CPU ou memória, repita o job à mão",
+        names.join(", "),
+        urls.join(", ")
+    )
+}
+
+/// O que fazer com um CI vermelho. Só há repetição quando todos os checks
+/// falhos são de infraestrutura, porque `gh run rerun --failed` repete todos.
+pub fn triage(repo: &str, info: &Value, reruns: &[Value]) -> Res<Triage> {
+    let sha = text(info, "headRefOid");
+    let mut runs: Vec<Target> = Vec::new();
+    for check in failed_checks(info) {
+        let Some((run, job)) = actions_ids(repo, check) else { return Ok(Triage::Fix) };
+        if !matches!(text(check, "conclusion"), "FAILURE" | "STARTUP_FAILURE") {
+            return Ok(Triage::Fix);
+        }
+        match annotations(repo, job) {
+            Ok(found) if !found.is_empty() && found.iter().all(|m| infra_message(m)) => {}
+            Ok(_) => return Ok(Triage::Fix),
+            Err(e) if e.interrupted() => return Err(e),
+            // Job já repetido: a anotação ilegível não justifica chamar o modelo.
+            Err(_) => {
+                let asked =
+                    |r: &Value| rerun_record(r, sha, run) && r["requested"] == true && recorded(r, job);
+                if !reruns.iter().any(asked) {
+                    return Ok(Triage::Fix);
+                }
+            }
+        }
+        let name = check_name(check).to_string();
+        match runs.iter_mut().find(|t| t.run == run) {
+            Some(target) => {
+                target.jobs.push(job);
+                target.names.push(name);
+            }
+            None => runs.push(Target { run, jobs: vec![job], names: vec![name] }),
+        }
+    }
+    if runs.is_empty() {
+        return Ok(Triage::Fix);
+    }
+
+    let (mut persistent, mut running, mut stale, mut again) = (vec![], vec![], vec![], vec![]);
+    for target in runs {
+        let state = run_info(repo, target.run)?;
+        if state["head_sha"] != sha {
+            return Ok(Triage::Fix);
+        }
+        let retried = int(&state["run_attempt"]).is_some_and(|n| n > 1);
+        let old_attempt = reruns.iter().any(|r| {
+            rerun_record(r, sha, target.run)
+                && target.jobs.iter().all(|j| recorded(r, *j))
+                && (r["requested"] == true || retried)
+        });
+        if old_attempt {
+            stale.push(target);
+        } else if retried {
+            persistent.push(target);
+        } else if state["status"] != "completed" {
+            running.push(target);
+        } else {
+            again.push(target);
+        }
+    }
+
+    let reason = |targets: &[Target], head: &str, what: &str| {
+        infra_reason(head, repo, sha, &targets.iter().collect::<Vec<_>>(), what)
+    };
+    let failure = "Falha de infraestrutura no CI";
+    Ok(if !persistent.is_empty() {
+        let head = "Falha de infraestrutura persistente no CI";
+        Triage::Stop(reason(&persistent, head, "já repetido uma vez"))
+    } else if !again.is_empty() {
+        Triage::Rerun(again)
+    } else if !running.is_empty() {
+        Triage::Wait(reason(&running, failure, "mas a execução não concluiu no tempo limite"))
+    } else {
+        let what = "repetição pedida, mas o GitHub não mostrou nova tentativa no tempo limite";
+        Triage::Wait(reason(&stale, failure, what))
+    })
 }
 
 pub fn cli(args: &[String]) -> Res<i32> {
@@ -79,4 +255,44 @@ pub fn cli(args: &[String]) -> Res<i32> {
     let result = wait(pr)?;
     println!("{result}");
     Ok(if result["ci"] == "red" { 2 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infra_messages_are_anchored() {
+        for yes in [
+            "The hosted runner: GitHub Actions 2 lost communication with the server. Anything",
+            "The self-hosted runner: box lost communication with the server.",
+            "The job was not acquired by Runner of type hosted even after multiple attempts",
+            "GitHub Actions has encountered an internal error when running your job.",
+        ] {
+            assert!(infra_message(yes), "{yes}");
+        }
+        for no in [
+            "Process completed with exit code 1.",
+            "error: lost communication with the server",
+            "The operation was canceled.",
+        ] {
+            assert!(!infra_message(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn actions_ids_only_from_this_repo() {
+        let check = |url: &str| json!({"__typename": "CheckRun", "detailsUrl": url});
+        let ours = "https://github.com/dono/app/actions/runs/77/job/770";
+        assert_eq!(actions_ids("dono/app", &check(ours)), Some((77, 770)));
+        for url in [
+            "https://github.com/outro/app/actions/runs/77/job/770",
+            "https://ci.example.org/dono/app/actions/runs/77/job/770",
+            "https://github.com/dono/app/runs/770",
+        ] {
+            assert_eq!(actions_ids("dono/app", &check(url)), None, "{url}");
+        }
+        let status = json!({"__typename": "StatusContext", "detailsUrl": ours});
+        assert_eq!(actions_ids("dono/app", &status), None);
+    }
 }

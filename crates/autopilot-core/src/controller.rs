@@ -1,10 +1,12 @@
 //! Controlador do laço. O PID desta execução é o dono das travas.
 use std::io::{IsTerminal, Read};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
+use crate::ci::{Target, Triage};
 use crate::github::{approved, labels, origin_repo, pr_info, related, valid_repo};
 use crate::json::{dumps, field, int, list, num, str_field, text, truthy};
 use crate::lock::Owner;
@@ -254,6 +256,8 @@ struct Job {
     round: i64,
     fixes: i64,
     planning: Option<String>,
+    /// Repetições de CI: `{"sha","run","jobs","requested"}`.
+    reruns: Vec<Value>,
 }
 
 impl Job {
@@ -270,6 +274,7 @@ impl Job {
                 round: 1,
                 fixes: 0,
                 planning: None,
+                reruns: vec![],
             });
         }
         if int(&pending["issue"]) != Some(issue) {
@@ -287,6 +292,7 @@ impl Job {
             round: integer("review_round")?,
             fixes: integer("fix_count")?,
             planning: pending["planning"].as_str().map(str::to_string),
+            reruns: list(pending, "reruns").to_vec(),
         })
     }
 
@@ -297,6 +303,9 @@ impl Job {
         });
         if let Some(planning) = &self.planning {
             v["planning"] = json!(planning);
+        }
+        if !self.reruns.is_empty() {
+            v["reruns"] = json!(self.reruns);
         }
         v
     }
@@ -336,6 +345,85 @@ impl Loop<'_> {
         let pr = if matches!(job.step.as_str(), "review" | "fix") { pr } else { "" };
         let round = if job.step == "review" { job.round.to_string() } else { String::new() };
         claude::run(&job.issue.to_string(), &job.step, pr, &round)
+    }
+
+    /// Espera o CI e grava o passo seguinte. Falha de infraestrutura é repetida
+    /// aqui, sem modelo nem push. `Some` é o motivo de bloqueio.
+    fn ci(&self, job: &mut Job) -> Res<Option<String>> {
+        let limit = Duration::from_secs(ci::env_u64("AUTOPILOT_CI_TIMEOUT", 1800));
+        let interval = Duration::from_secs(ci::env_u64("AUTOPILOT_CI_POLL_S", 15));
+        let blocked = |issue: i64, why: String| Ok(Some(format!("{why} e rode --issue {issue}.")));
+        let mut waiting = None;
+        loop {
+            platform::check_cancelled()?;
+            let (verdict, info) = ci::poll(job.url()?)?;
+            if verdict["ci"] != "red" {
+                self.save(job, "review")?;
+                return Ok(None);
+            }
+            match ci::triage(self.repo, &info, &job.reruns)? {
+                Triage::Fix => {
+                    self.save(job, "fix")?;
+                    return Ok(None);
+                }
+                Triage::Stop(why) => return blocked(job.issue, why),
+                Triage::Wait(why) => {
+                    if waiting.get_or_insert_with(Instant::now).elapsed() >= limit {
+                        return blocked(job.issue, why);
+                    }
+                    platform::sleep(interval)?;
+                }
+                Triage::Rerun(targets) => {
+                    waiting = None;
+                    for target in &targets {
+                        if let Some(why) = self.rerun(job, text(&info, "headRefOid"), target)? {
+                            return blocked(job.issue, why);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Repete os jobs falhos de uma execução. O registro é gravado antes do
+    /// comando, para que a retomada não repita duas vezes.
+    fn rerun(&self, job: &mut Job, sha: &str, target: &Target) -> Res<Option<String>> {
+        let run = target.run;
+        let record = json!({"sha": sha, "run": run, "jobs": target.jobs, "requested": false});
+        let at = match job.reruns.iter().position(|r| ci::rerun_record(r, sha, run)) {
+            Some(at) => {
+                job.reruns[at] = record;
+                at
+            }
+            None => {
+                job.reruns.push(record);
+                job.reruns.len() - 1
+            }
+        };
+        self.save(job, "ci")?;
+        let out = proc::gh().args(["run", "rerun", &run.to_string(), "--failed"]).output()?;
+        if !out.ok() {
+            let error = out.stderr.trim();
+            let state = ci::run_info(self.repo, run)?;
+            // A execução andou por fora: a triagem decide com o estado novo.
+            if int(&state["run_attempt"]).is_some_and(|n| n > 1) || state["status"] != "completed" {
+                return Ok(None);
+            }
+            let forbidden = error.contains("HTTP 403") && !error.to_lowercase().contains("rate limit");
+            if forbidden || error.contains("cannot be rerun") {
+                let what = format!("e o GitHub recusou a repetição ({error})");
+                let head = "Falha de infraestrutura no CI";
+                return Ok(Some(ci::infra_reason(head, self.repo, sha, &[target], &what)));
+            }
+            return Err(Stop::new(format!("gh run rerun {run} falhou ({}): {error}", out.code)));
+        }
+        job.reruns[at]["requested"] = json!(true);
+        self.save(job, "ci")?;
+        let note = format!("autopilot: rerun de infraestrutura — {} (run {run})", target.names.join(", "));
+        println!("{note}");
+        // Melhor esforço: o registro local e o `run_attempt` já impedem repetir de novo.
+        let _ = proc::gh().args(["pr", "comment", job.url()?, "--body", &note]).output()?;
+        Ok(None)
     }
 
     /// deliver → ci → review → fix… → merge, gravando o passo ao concluir o anterior.
@@ -389,8 +477,9 @@ impl Loop<'_> {
 
             match step.as_str() {
                 "ci" => {
-                    let red = ci::wait(job.url()?)?["ci"] == "red";
-                    self.save(&mut job, if red { "fix" } else { "review" })?;
+                    if let Some(why) = self.ci(&mut job)? {
+                        return end(&job, "blocked", why);
+                    }
                 }
                 "merge" => {
                     let wanted = labels(&view_issue(issue, "labels")?).contains(&"needs-human-review");

@@ -49,6 +49,27 @@ def event(name):
         print(name, file=f)
 
 
+# CI roteirizado por ci.json. Ausente, vale o check verde acima.
+ci = json.loads(knob("ci.json", "null"))
+
+
+def run_of(run):
+    return ci["runs"].setdefault(str(run), {})
+
+
+def save_ci():
+    (root/"ci.json").write_text(json.dumps(ci))
+
+
+if ci:
+    fixed = "fix" in knob("events").splitlines()
+    pr["statusCheckRollup"][:1] = [dict(
+        __typename="CheckRun", name=c["name"], status="COMPLETED",
+        conclusion="SUCCESS" if fixed else c["conclusion"],
+        detailsUrl=f"https://github.com/fixture/demo/actions/runs/{c['run']}/job/"
+                   f"{c['run']*10+run_of(c['run']).get('n', 0)}") for c in ci["checks"]]
+
+
 if client == "git":
     if args[0] == "push":
         assert len(args) == 4 and args[1:3] == ["--", "origin"]
@@ -79,6 +100,9 @@ if client == "gh":
     elif cmd == "pr view":
         if (root/"interrupt").exists() and args[-1] == "headRefOid,statusCheckRollup":
             sys.exit(1)
+        if (ci and ci.get("interrupt_after_rerun") and args[-1] == "headRefOid,statusCheckRollup"
+                and "rerun" in knob("events").splitlines()):
+            sys.exit(1)
         print(json.dumps(pr))
     elif cmd == "repo view":
         print(json.dumps(dict(defaultBranchRef=dict(name="main"), squashMergeAllowed=True)))
@@ -95,12 +119,53 @@ if client == "gh":
         (root/"open").touch()
         event("deliver")
         print(url)
+    elif cmd == "run rerun":
+        assert args[3] == "--failed"
+        run = run_of(args[2])
+        if ci.get("rerun_error"):
+            # "meanwhile": a execução andou por fora enquanto o comando era recusado.
+            if ci.get("meanwhile"):
+                run.update(ci["meanwhile"])
+                for c in ci["checks"]:
+                    c["conclusion"] = "SUCCESS"
+                save_ci()
+            print(ci["rerun_error"], file=sys.stderr)
+            sys.exit(1)
+        event("rerun")
+        run["attempt"] = run.get("attempt", 1) + 1
+        if ci["mode"] == "once":
+            for c in ci["checks"]:
+                if str(c["run"]) == args[2]:
+                    c["conclusion"] = "SUCCESS"
+        elif ci["mode"] == "always":
+            run["n"] = run.get("n", 0) + 1
+        save_ci()
+    elif cmd == "run view":
+        assert "--log-failed" in args
+        print("tests\tstep\terror: LOG-LINE")
+    elif cmd == "pr comment" and "--body" in args:
+        body = args[args.index("--body")+1]
+        assert body.startswith("autopilot: rerun")
+        with (root/"comments").open("a") as f:
+            print(body, file=f)
     elif cmd == "pr comment":
         assert "--body-file" in args and "Aguarda" in sys.stdin.read()
         event("ready")
     elif args[0] == "api":
         path = args[1]
-        if "/collaborators/" in path:
+        if "/check-runs/" in path:
+            assert path.startswith("repos/fixture/demo/check-runs/") and path.endswith("/annotations")
+            run = int(path.split("/")[-2]) // 10
+            messages = next(c for c in ci["checks"] if c["run"] == run)["annotations"]
+            if messages is None:
+                print("gh: Not Found (HTTP 404)", file=sys.stderr)
+                sys.exit(1)
+            print(json.dumps([dict(annotation_level="failure", message=m) for m in messages]))
+        elif "/actions/runs/" in path:
+            state = run_of(path.split("/")[-1])
+            print(json.dumps(dict(head_sha=state.get("sha") or sha, run_attempt=state.get("attempt", 1),
+                                  status=state.get("status", "completed"))))
+        elif "/collaborators/" in path:
             login = path.split("/")[-2]
             calls = int(knob("permission-calls", "0")) + 1
             (root/"permission-calls").write_text(str(calls))
