@@ -109,6 +109,13 @@ anexa a cada fase de implementação e correção continua exigindo o uso dele.
   Repita o comando com `--resume`.
 - **Três bloqueios seguidos** encerram a fila.
 
+Quando o próprio GitHub Actions informa que a falha é de infraestrutura (runner
+sem comunicação, job não adquirido ou erro interno), o Autopilot repete sozinho os
+jobs falhos uma única vez, sem chamar o modelo nem fazer push. Se a falha
+continuar, a issue é bloqueada e o motivo diz os checks, a URL da execução e o
+SHA. Confira o status do GitHub Actions, repita o job à mão e rode o comando
+de novo com `--issue N`.
+
 | Código | Significado |
 |---|---|
 | 0 | terminou, com ou sem issues bloqueadas |

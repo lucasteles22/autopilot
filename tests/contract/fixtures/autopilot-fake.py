@@ -49,6 +49,51 @@ def event(name):
         print(name, file=f)
 
 
+# CI roteirizado por ci.json. Ausente, vale o check verde acima.
+ci = json.loads(knob("ci.json", "null"))
+
+
+def run_of(run):
+    return ci["runs"].setdefault(str(run), {})
+
+
+def save_ci():
+    (root/"ci.json").write_text(json.dumps(ci))
+
+
+if ci:
+    fixed = "fix" in knob("events").splitlines()
+    # Com "context", o check é de um CI externo (StatusContext).
+    pr["statusCheckRollup"][:1] = [dict(
+        __typename="StatusContext", context=c["context"], targetUrl=c["url"],
+        state="SUCCESS" if fixed else c["state"]) if "context" in c else dict(
+        __typename="CheckRun", name=c["name"], status="COMPLETED",
+        conclusion="SUCCESS" if fixed else c["conclusion"],
+        detailsUrl=f"https://github.com/fixture/demo/actions/runs/{c['run']}/job/"
+                   f"{c['run']*10+run_of(c['run']).get('n', 0)}") for c in ci["checks"]]
+
+
+def advance_ci():
+    """"views": um passo por consulta do CI, e o último vale para sempre."""
+    views = ci["views"]
+    step = views.pop(0) if len(views) > 1 else views[0]
+    for run, change in step.get("runs", {}).items():
+        run_of(run).update(change)
+    save_ci()
+    shown = []
+    for check in pr["statusCheckRollup"]:
+        source = next((c for c in ci["checks"] if c.get("name") and c["name"] == check.get("name")), None)
+        if source and source["name"] in step.get("hide", []):
+            continue
+        if source:
+            job = source["run"]*10 + run_of(source["run"]).get("n", 0)
+            check["detailsUrl"] = f"https://github.com/fixture/demo/actions/runs/{source['run']}/job/{job}"
+            if source["name"] in step.get("pending", []):
+                check.update(status="IN_PROGRESS", conclusion="")
+        shown.append(check)
+    pr["statusCheckRollup"] = shown
+
+
 if client == "git":
     if args[0] == "push":
         assert len(args) == 4 and args[1:3] == ["--", "origin"]
@@ -79,6 +124,11 @@ if client == "gh":
     elif cmd == "pr view":
         if (root/"interrupt").exists() and args[-1] == "headRefOid,statusCheckRollup":
             sys.exit(1)
+        if (ci and ci.get("interrupt_after_rerun") and args[-1] == "headRefOid,statusCheckRollup"
+                and "rerun" in knob("events").splitlines()):
+            sys.exit(1)
+        if ci and ci.get("views") and args[-1] == "headRefOid,statusCheckRollup":
+            advance_ci()
         print(json.dumps(pr))
     elif cmd == "repo view":
         print(json.dumps(dict(defaultBranchRef=dict(name="main"), squashMergeAllowed=True)))
@@ -95,12 +145,77 @@ if client == "gh":
         (root/"open").touch()
         event("deliver")
         print(url)
+    elif cmd == "run rerun":
+        assert args[3:] == ["--failed", "--repo", "fixture/demo"]
+        run = run_of(args[2])
+        if ci.get("rerun_error"):
+            # "meanwhile": a execução andou por fora enquanto o comando era recusado.
+            if ci.get("meanwhile"):
+                run.update(ci["meanwhile"])
+                for c in ci["checks"]:
+                    c["conclusion"] = "SUCCESS"
+                save_ci()
+            # "flap": só a releitura seguinte vê a execução em andamento.
+            if ci.get("flap"):
+                run["once"] = dict(status="in_progress")
+                save_ci()
+            with (root/"refusals").open("a") as f:
+                print(args[2], file=f)
+            if ci.get("after_refusal"):
+                run["read"] = ci["after_refusal"]
+                save_ci()
+            print(ci["rerun_error"], file=sys.stderr)
+            sys.exit(1)
+        event("rerun")
+        run["attempt"] = run.get("attempt", 1) + 1
+        if ci["mode"] == "once":
+            for c in ci["checks"]:
+                if str(c["run"]) == args[2]:
+                    c["conclusion"] = "SUCCESS"
+        elif ci["mode"] == "always":
+            run["n"] = run.get("n", 0) + 1
+        save_ci()
+    elif cmd == "run view":
+        assert "--log-failed" in args and args[args.index("--repo")+1] == "fixture/demo"
+        print("tests\tstep\terror: LOG-LINE")
+    elif cmd == "pr comment" and "--body" in args:
+        body = args[args.index("--body")+1]
+        assert body.startswith("autopilot: rerun")
+        with (root/"comments").open("a") as f:
+            print(body, file=f)
     elif cmd == "pr comment":
         assert "--body-file" in args and "Aguarda" in sys.stdin.read()
         event("ready")
     elif args[0] == "api":
         path = args[1]
-        if "/collaborators/" in path:
+        if "/check-runs/" in path:
+            assert path.startswith("repos/fixture/demo/check-runs/") and path.endswith("/annotations")
+            run = int(path.split("/")[-2]) // 10
+            messages = next(c for c in ci["checks"] if c["run"] == run)["annotations"]
+            if messages is None:
+                print("gh: Not Found (HTTP 404)", file=sys.stderr)
+                sys.exit(1)
+            print(json.dumps([dict(annotation_level="failure", message=m) for m in messages]))
+        elif "/actions/runs/" in path:
+            state = run_of(path.split("/")[-1])
+            if state.get("read") == "fail":
+                print("gh: Bad Gateway (HTTP 504)", file=sys.stderr)
+                sys.exit(1)
+            if state.get("read") == "cancel":
+                import signal
+                import time
+                os.kill(os.getppid(), signal.SIGTERM)
+                time.sleep(30)
+            if "once" in state:
+                state = dict(state, **run_of(path.split("/")[-1]).pop("once"))
+                save_ci()
+            status = state.get("status", "completed")
+            passed = fixed or all(c["conclusion"] == "SUCCESS" for c in ci["checks"]
+                                  if str(c["run"]) == path.split("/")[-1])
+            conclusion = state.get("conclusion") or ("success" if passed else "failure")
+            print(json.dumps(dict(head_sha=state.get("sha") or sha, run_attempt=state.get("attempt", 1),
+                                  status=status, conclusion=conclusion if status == "completed" else None)))
+        elif "/collaborators/" in path:
             login = path.split("/")[-2]
             calls = int(knob("permission-calls", "0")) + 1
             (root/"permission-calls").write_text(str(calls))
