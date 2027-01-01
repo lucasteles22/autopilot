@@ -48,12 +48,14 @@ pub fn wait(pr: &str) -> Res<Value> {
     Ok(poll(pr)?.0)
 }
 
-/// O veredito de `wait` e a resposta do `gh pr view` que o produziu.
-pub fn poll(pr: &str) -> Res<(Value, Value)> {
+/// O veredito de `wait`, a resposta do `gh pr view` que o produziu e se algum
+/// check foi visto em curso durante a espera.
+pub fn poll(pr: &str) -> Res<(Value, Value, bool)> {
     let limit = env_u64("AUTOPILOT_CI_TIMEOUT", 1800);
     let none_after = env_u64("AUTOPILOT_CI_NONE_S", 90);
     let interval = Duration::from_secs(env_u64("AUTOPILOT_CI_POLL_S", 15));
     let start = Instant::now();
+    let mut running = false;
     loop {
         let out = proc::gh().args(["pr", "view", pr, "--json", "headRefOid,statusCheckRollup"]).output()?;
         if !out.ok() {
@@ -64,6 +66,7 @@ pub fn poll(pr: &str) -> Res<(Value, Value)> {
             .filter(Value::is_object)
             .ok_or_else(|| Stop::new("autopilot ci: resposta do gh ilegível — erro do laço, não da issue"))?;
         let (total, pending, failed) = tally(&info);
+        running |= pending > 0;
         let elapsed = start.elapsed().as_secs();
         let ci = if total == 0 {
             (elapsed >= none_after).then_some("none")
@@ -72,7 +75,7 @@ pub fn poll(pr: &str) -> Res<(Value, Value)> {
         };
         if let Some(ci) = ci {
             let verdict = json!({"sha": info["headRefOid"], "ci": ci, "failed": failed});
-            return Ok((verdict, info));
+            return Ok((verdict, info, running));
         }
         if elapsed >= limit {
             return Err(Stop::new(format!(
@@ -121,7 +124,8 @@ pub fn annotations(repo: &str, job: u64) -> Res<Vec<String>> {
         .collect())
 }
 
-/// `run_attempt`, `status` e `head_sha` de uma execução. Falha é erro do laço.
+/// `run_attempt`, `status`, `head_sha` e, se concluída, `conclusion` de uma
+/// execução. Falha é erro do laço.
 pub fn run_info(repo: &str, run: u64) -> Res<Value> {
     let info = proc::gh().args(["api", &format!("repos/{repo}/actions/runs/{run}")]).json()?;
     if int(&info["run_attempt"]).is_none() || !info["status"].is_string() || !info["head_sha"].is_string() {
@@ -143,11 +147,16 @@ pub struct Target {
 
 pub enum Triage {
     Fix,
-    /// Motivo de bloqueio se o tempo estourar.
-    Wait(String),
+    /// Motivo de bloqueio se o tempo estourar e as execuções esperadas.
+    Wait(String, Vec<Target>),
     Rerun(Vec<Target>),
     /// Motivo de bloqueio.
     Stop(String),
+}
+
+/// Registro de repetição, gravado em `pending.reruns`.
+pub fn new_record(sha: &str, target: &Target) -> Value {
+    json!({"sha": sha, "run": target.run, "jobs": target.jobs, "names": target.names, "requested": false})
 }
 
 /// Registro de repetição desta execução neste SHA.
@@ -159,8 +168,12 @@ fn recorded(record: &Value, job: u64) -> bool {
     list(record, "jobs").iter().any(|j| *j == job)
 }
 
+pub const FAILURE: &str = "Falha de infraestrutura no CI";
+const UNFINISHED: &str = "mas a execução não concluiu no tempo limite";
+const NO_ATTEMPT: &str = "repetição pedida, mas o GitHub não mostrou nova tentativa no tempo limite";
+
 /// Motivo de bloqueio, sem o comando de retomada, que o controlador acrescenta.
-pub fn infra_reason(head: &str, repo: &str, sha: &str, targets: &[&Target], what: &str) -> String {
+pub fn infra_reason(head: &str, repo: &str, sha: &str, targets: &[Target], what: &str) -> String {
     let names: Vec<_> = targets.iter().flat_map(|t| &t.names).map(String::as_str).collect();
     let urls: Vec<_> = targets.iter().map(|t| run_url(repo, t.run)).collect();
     format!(
@@ -224,30 +237,68 @@ pub fn triage(repo: &str, info: &Value, reruns: &[Value]) -> Res<Triage> {
         };
         if old_attempt {
             stale.push(target);
+        } else if state["status"] != "completed" && (!retried || records.is_empty()) {
+            // Com `run_attempt > 1` e sem registro, é uma repetição feita à mão.
+            running.push(target);
         } else if retried {
             persistent.push(target);
-        } else if state["status"] != "completed" {
-            running.push(target);
         } else {
             again.push(target);
         }
     }
 
-    let reason = |targets: &[Target], head: &str, what: &str| {
-        infra_reason(head, repo, sha, &targets.iter().collect::<Vec<_>>(), what)
-    };
-    let failure = "Falha de infraestrutura no CI";
+    let reason = |targets: &[Target], head: &str, what: &str| infra_reason(head, repo, sha, targets, what);
     Ok(if !persistent.is_empty() {
         let head = "Falha de infraestrutura persistente no CI";
         Triage::Stop(reason(&persistent, head, "já repetido uma vez"))
     } else if !again.is_empty() {
         Triage::Rerun(again)
     } else if !running.is_empty() {
-        Triage::Wait(reason(&running, failure, "mas a execução não concluiu no tempo limite"))
+        Triage::Wait(reason(&running, FAILURE, UNFINISHED), running)
     } else {
-        let what = "repetição pedida, mas o GitHub não mostrou nova tentativa no tempo limite";
-        Triage::Wait(reason(&stale, failure, what))
+        Triage::Wait(reason(&stale, FAILURE, NO_ATTEMPT), stale)
     })
+}
+
+/// O resumo do PR pode omitir por instantes o check de uma execução repetida.
+/// Antes de aceitar um CI sem falhas, cada execução registrada neste SHA precisa
+/// ter concluído com sucesso. `Some` é o motivo de bloqueio se o tempo estourar.
+pub fn unsettled(repo: &str, sha: &str, green: bool, reruns: &[Value]) -> Res<Option<String>> {
+    let (mut failed, mut running, mut stale) = (vec![], vec![], vec![]);
+    for record in reruns.iter().filter(|r| r["sha"] == sha) {
+        let run = record["run"].as_u64().ok_or_else(|| Stop::new("Registro de repetição sem execução."))?;
+        let state = run_info(repo, run)?;
+        let done = state["status"] == "completed";
+        if done && matches!(text(&state, "conclusion"), "success" | "neutral" | "skipped") {
+            continue;
+        }
+        let retried = int(&state["run_attempt"]).is_some_and(|n| n > 1);
+        let asked = record["requested"] == true;
+        // Nada foi repetido: a falha antiga não contradiz um resumo verde.
+        if done && green && !retried && !asked {
+            continue;
+        }
+        let names = list(record, "names").iter().filter_map(Value::as_str).map(str::to_string).collect();
+        let target = Target { run, jobs: vec![], names };
+        if !done {
+            running.push(target);
+        } else if asked && !retried {
+            stale.push(target);
+        } else {
+            failed.push(target);
+        }
+    }
+    let (targets, head, what) = if !failed.is_empty() {
+        let what = "a execução terminou sem sucesso, mas o PR não mostra o check falho";
+        (failed, "Falha persistente no CI", what)
+    } else if !running.is_empty() {
+        (running, FAILURE, UNFINISHED)
+    } else if !stale.is_empty() {
+        (stale, FAILURE, NO_ATTEMPT)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(infra_reason(head, repo, sha, &targets, what)))
 }
 
 /// Fim do log: até 60 linhas e 4000 caracteres.
@@ -256,6 +307,11 @@ fn log_tail(log: &str) -> String {
     let tail = lines[lines.len().saturating_sub(60)..].join("\n");
     let skip = tail.chars().count().saturating_sub(4000);
     tail.chars().skip(skip).collect()
+}
+
+/// Até 20 anotações, cada uma com até 500 caracteres.
+fn cap_notes(notes: &[String]) -> Vec<String> {
+    notes.iter().take(20).map(|n| n.chars().take(500).collect()).collect()
 }
 
 /// Nomes, anotações e logs dos checks falhos (até 10), para a fase `fix`.
@@ -275,12 +331,13 @@ pub fn evidence(repo: &str, pr: &str) -> Res<Value> {
                 Err(_) => {}
             }
             match annotations(repo, job) {
-                Ok(messages) => notes = messages,
+                Ok(messages) => notes = cap_notes(&messages),
                 Err(e) if e.interrupted() => return Err(e),
                 Err(_) => {}
             }
             let (run, job) = (run.to_string(), job.to_string());
-            let out = proc::gh().args(["run", "view", &run, "--job", &job, "--log-failed"]).output()?;
+            let args = ["run", "view", &run, "--job", &job, "--log-failed", "--repo", repo];
+            let out = proc::gh().args(args).output()?;
             if out.ok() {
                 log = log_tail(&out.stdout);
             }

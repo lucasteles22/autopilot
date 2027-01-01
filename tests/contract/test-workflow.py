@@ -555,7 +555,8 @@ class Workflow(unittest.TestCase):
                 self.assert_blocked(error, "actions/runs/77", "--issue 31")
 
     def test_infra_rerun_transient_failure_resumes(self):
-        for error in ("HTTP 502", "HTTP 403: API rate limit exceeded"):
+        for error in ("HTTP 502", "HTTP 403: API rate limit exceeded",
+                      "run 77 cannot be rerun; API rate limit exceeded"):
             with self.subTest(error):
                 self.setUp()
                 self.ci(rerun_error=error)
@@ -569,10 +570,125 @@ class Workflow(unittest.TestCase):
         for meanwhile in (dict(attempt=2), dict(status="in_progress")):
             with self.subTest(meanwhile=meanwhile):
                 self.setUp()
-                self.ci(rerun_error="HTTP 403: already running", meanwhile=meanwhile)
+                self.env["AUTOPILOT_CI_TIMEOUT"] = "20"
+                views = [{}, {}, self.DONE] if "status" in meanwhile else None
+                self.ci(rerun_error="HTTP 403: already running", meanwhile=meanwhile, views=views)
                 self.invoke("claude", "--issue", "31", "--needs-review")
                 self.assertEqual(self.trace(), ["deliver", "APPROVED", "ready"])
                 self.assertEqual(self.ledger()["status"], "ready")
+                if views:
+                    self.assert_views_seen()
+
+    def test_infra_refusal_survives_unreadable_run(self):
+        self.ci(rerun_error="HTTP 403: Resource not accessible", after_refusal="fail")
+        self.invoke("claude", "--issue", "31", rc=3)
+        self.assertIn("Resource not accessible", self.stderr)
+        self.assertIn("HTTP 504", self.stderr)
+        self.assertFalse(self.pending()["reruns"][0]["requested"])
+
+    def test_infra_cancel_after_refusal(self):
+        self.ci(rerun_error="HTTP 403: Resource not accessible", after_refusal="cancel")
+        self.invoke("claude", "--issue", "31", rc=143)
+        self.assertNotIn("Resource not accessible", self.stderr)
+
+    # Passos de "views": o resumo do PR omite o check enquanto a execução roda.
+    OMITTED = dict(hide=["tests"], runs={"77": dict(status="in_progress")})
+    DONE = dict(runs={"77": dict(status="completed")})
+
+    def assert_views_seen(self):
+        self.assertEqual(len(json.loads((self.root/"ci.json").read_text())["views"]), 1)
+
+    def omissions(self):
+        """Com outro check verde à vista e como único check."""
+        for checks in ([self.check(), self.check("lint", 78, "SUCCESS")], [self.check()]):
+            self.setUp()
+            self.env["AUTOPILOT_CI_TIMEOUT"] = "20"
+            yield checks
+
+    def test_infra_omitted_check_waits_for_the_run(self):
+        for checks in self.omissions():
+            self.ci(checks=checks, views=[{}, self.OMITTED, self.OMITTED, self.DONE])
+            self.invoke("claude", "--issue", "31", "--needs-review")
+            self.assertEqual(self.trace(), ["deliver", "rerun", "APPROVED", "ready"])
+            self.assert_views_seen()
+
+    def test_infra_omitted_check_that_fails_again_blocks(self):
+        for checks in self.omissions():
+            self.ci("always", checks=checks, views=[{}, self.OMITTED, self.OMITTED, self.DONE])
+            self.invoke("claude", "--issue", "31")
+            self.assertEqual(self.trace(), ["deliver", "rerun"])
+            self.assert_blocked("persistente", "actions/runs/77", "--issue 31")
+
+    def test_infra_omitted_check_on_resume(self):
+        for checks in self.omissions():
+            self.ci(interrupt_after_rerun=True)
+            self.invoke("claude", "--issue", "31", rc=3)
+            self.ci(checks=checks, runs={"77": dict(attempt=2, n=1)}, views=[self.OMITTED, self.OMITTED, self.DONE])
+            self.invoke("codex", "--issue", "31", "--resume")
+            self.assertEqual(self.trace(), ["deliver", "rerun"])
+            self.assert_blocked("persistente", "actions/runs/77")
+
+    def test_infra_omitted_check_is_bounded(self):
+        failed = dict(hide=["tests"], runs={"77": dict(status="completed")})
+        for last, fragment in ((self.OMITTED, "não concluiu"), (failed, "persistente")):
+            for checks in self.omissions():
+                with self.subTest(fragment):
+                    self.env["AUTOPILOT_CI_TIMEOUT"] = "1"
+                    self.ci("always", checks=checks, views=[{}, last])
+                    self.invoke("claude", "--issue", "31")
+                    self.assertEqual(self.trace(), ["deliver", "rerun"])
+                    self.assert_blocked(fragment, "CI: tests em", "https://github.com/fixture/demo/actions/runs/77",
+                                        self.env["TEST_SHA"], "Confira", "--issue 31")
+
+    def test_infra_unrequested_record(self):
+        # (execução, resumo do PR, motivo do bloqueio ou None se o CI é aceito)
+        cases = ((dict(attempt=1), {}, None),
+                 (dict(attempt=2), {}, "persistente"),
+                 (dict(attempt=1), dict(hide=["tests"]), "persistente"))
+        for run, view, fragment in cases:
+            with self.subTest(run=run, view=view):
+                self.setUp()
+                self.ci(rerun_error="HTTP 502")
+                self.invoke("claude", "--issue", "31", "--needs-review", rc=3)
+                self.ci(checks=[self.check(conclusion="SUCCESS")], views=[view],
+                        runs={"77": dict(run, conclusion="failure")})
+                self.invoke("claude", "--issue", "31", "--resume", "--needs-review")
+                if fragment:
+                    self.assertEqual(self.trace(), ["deliver"])
+                    self.assert_blocked(fragment, "actions/runs/77")
+                else:
+                    self.assertEqual(self.trace(), ["deliver", "APPROVED", "ready"])
+
+    def test_infra_running_checks_renew_the_deadline(self):
+        # O CI passa do prazo contado da omissão, e a execução fecha logo depois dos jobs.
+        self.env.update(AUTOPILOT_CI_TIMEOUT="4", AUTOPILOT_CI_POLL_S="1")
+        pending = dict(pending=["tests"])
+        self.ci(views=[{}, self.OMITTED, pending, pending, pending, {}, self.DONE])
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        self.assertEqual(self.trace(), ["deliver", "rerun", "APPROVED", "ready"])
+        self.assert_views_seen()
+
+    def test_infra_manual_rerun_in_progress_waits(self):
+        running = {"77": dict(attempt=2, status="in_progress")}
+        self.ci(runs=running)
+        self.invoke("claude", "--issue", "31")
+        self.assertEqual(self.trace(), ["deliver"])
+        self.assert_blocked("não concluiu", "actions/runs/77", "--issue 31")
+        # Sem registro, a omissão do check também não vale como CI verde.
+        failed = dict(runs={"77": dict(status="completed", n=1)})
+        for checks in self.omissions():
+            self.ci(checks=checks, runs=running, views=[{}, self.OMITTED, self.OMITTED, failed])
+            self.invoke("claude", "--issue", "31")
+            self.assertEqual(self.trace(), ["deliver"])
+            self.assert_blocked("persistente", "actions/runs/77")
+
+    def test_infra_two_runs_rerun_together(self):
+        self.ci(checks=[self.check(), self.check("lint", 78)])
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        self.assertEqual(self.trace(), ["deliver", "rerun", "rerun", "APPROVED", "ready"])
+        row = self.ledger()
+        self.assertEqual((row["status"], [(r["run"], r["requested"]) for r in row["reruns"]]),
+                         ("ready", [(77, True), (78, True)]))
 
     def test_infra_resume_attempt_two_without_request(self):
         self.ci(rerun_error="HTTP 502")
@@ -620,6 +736,12 @@ class Workflow(unittest.TestCase):
                 self.assert_evidence(fix[0])
                 others = [s for s in seen if s["context"] and s not in fix]
                 self.assertFalse([s for s in others if "ci" in json.loads(s["context"])])
+
+    def test_fix_context_caps_annotations(self):
+        self.ci(checks=[self.check(annotations=["é"*600]*25)])
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        fix = next(s for s in self.prompts() if "--address-review" in s["prompt"])
+        self.assertEqual(json.loads(fix["context"])["ci"][0]["annotations"], ["é"*500]*20)
 
     def test_standalone_fix_phase_carries_evidence(self):
         (self.root/"open").touch()

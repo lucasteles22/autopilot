@@ -256,7 +256,7 @@ struct Job {
     round: i64,
     fixes: i64,
     planning: Option<String>,
-    /// Repetições de CI: `{"sha","run","jobs","requested"}`.
+    /// Repetições de CI: `{"sha","run","jobs","names","requested"}`.
     reruns: Vec<Value>,
 }
 
@@ -363,46 +363,61 @@ impl Loop<'_> {
         let interval = Duration::from_secs(ci::env_u64("AUTOPILOT_CI_POLL_S", 15));
         let blocked = |issue: i64, why: String| Ok(Some(format!("{why} e rode --issue {issue}.")));
         let mut waiting = None;
+        // Execuções esperadas sem registro, como uma repetição feita à mão.
+        let mut watched: Vec<Value> = Vec::new();
         loop {
             platform::check_cancelled()?;
-            let (verdict, info) = ci::poll(job.url()?)?;
-            if verdict["ci"] != "red" {
-                self.save(job, "review")?;
-                return Ok(None);
+            let (verdict, info, running) = ci::poll(job.url()?)?;
+            let sha = text(&info, "headRefOid");
+            // Só um check em curso ou um pedido aceito renova o prazo.
+            if running {
+                waiting = None;
             }
-            match ci::triage(self.repo, &info, &job.reruns)? {
-                Triage::Fix => {
-                    self.save(job, "fix")?;
+            let why = if verdict["ci"] == "red" {
+                match ci::triage(self.repo, &info, &job.reruns)? {
+                    Triage::Fix => {
+                        self.save(job, "fix")?;
+                        return Ok(None);
+                    }
+                    Triage::Stop(why) => return blocked(job.issue, why),
+                    Triage::Wait(why, targets) => {
+                        for target in &targets {
+                            if !watched.iter().any(|w| ci::rerun_record(w, sha, target.run)) {
+                                watched.push(ci::new_record(sha, target));
+                            }
+                        }
+                        why
+                    }
+                    Triage::Rerun(targets) => {
+                        let (mut accepted, mut moved) = (false, None);
+                        for target in &targets {
+                            match self.rerun(job, sha, target)? {
+                                Rerun::Accepted => accepted = true,
+                                Rerun::Moved(why) => moved = Some(why),
+                                Rerun::Refused(why) => return blocked(job.issue, why),
+                            }
+                        }
+                        if accepted {
+                            waiting = None;
+                        }
+                        let Some(why) = moved else { continue };
+                        why
+                    }
+                }
+            } else {
+                let mut known = job.reruns.clone();
+                let same = |a: &Value, b: &Value| a["sha"] == b["sha"] && a["run"] == b["run"];
+                known.extend(watched.iter().filter(|w| !job.reruns.iter().any(|r| same(r, w))).cloned());
+                let Some(why) = ci::unsettled(self.repo, sha, verdict["ci"] == "green", &known)? else {
+                    self.save(job, "review")?;
                     return Ok(None);
-                }
-                Triage::Stop(why) => return blocked(job.issue, why),
-                Triage::Wait(why) => {
-                    if waiting.get_or_insert_with(Instant::now).elapsed() >= limit {
-                        return blocked(job.issue, why);
-                    }
-                    platform::sleep(interval)?;
-                }
-                Triage::Rerun(targets) => {
-                    let (mut accepted, mut moved) = (false, None);
-                    for target in &targets {
-                        match self.rerun(job, text(&info, "headRefOid"), target)? {
-                            Rerun::Accepted => accepted = true,
-                            Rerun::Moved(why) => moved = Some(why),
-                            Rerun::Refused(why) => return blocked(job.issue, why),
-                        }
-                    }
-                    // Só um pedido aceito renova o prazo.
-                    if accepted {
-                        waiting = None;
-                    }
-                    if let Some(why) = moved {
-                        if waiting.get_or_insert_with(Instant::now).elapsed() >= limit {
-                            return blocked(job.issue, why);
-                        }
-                        platform::sleep(interval)?;
-                    }
-                }
+                };
+                why
+            };
+            if waiting.get_or_insert_with(Instant::now).elapsed() >= limit {
+                return blocked(job.issue, why);
             }
+            platform::sleep(interval)?;
         }
     }
 
@@ -410,7 +425,7 @@ impl Loop<'_> {
     /// comando, para que a retomada não repita duas vezes.
     fn rerun(&self, job: &mut Job, sha: &str, target: &Target) -> Res<Rerun> {
         let run = target.run;
-        let record = json!({"sha": sha, "run": run, "jobs": target.jobs, "requested": false});
+        let record = ci::new_record(sha, target);
         let at = match job.reruns.iter().position(|r| ci::rerun_record(r, sha, run)) {
             // A triagem não pede de novo; um registro confirmado nunca é sobrescrito.
             Some(at) if job.reruns[at]["requested"] == true => {
@@ -426,23 +441,31 @@ impl Loop<'_> {
             }
         };
         self.save(job, "ci")?;
-        let out = proc::gh().args(["run", "rerun", &run.to_string(), "--failed"]).output()?;
+        let out =
+            proc::gh().args(["run", "rerun", &run.to_string(), "--failed", "--repo", self.repo]).output()?;
         if !out.ok() {
             let error = out.stderr.trim().replace(['\r', '\n'], " ");
-            let state = ci::run_info(self.repo, run)?;
+            let failed = format!("gh run rerun {run} falhou ({}): {error}", out.code);
+            let state = ci::run_info(self.repo, run).map_err(|e| {
+                if e.interrupted() {
+                    return e;
+                }
+                Stop::new(format!("{failed}. A releitura da execução também falhou: {e}"))
+            })?;
             let reason = |what: String| {
-                ci::infra_reason("Falha de infraestrutura no CI", self.repo, sha, &[target], &what)
+                ci::infra_reason(ci::FAILURE, self.repo, sha, std::slice::from_ref(target), &what)
             };
             // A execução andou por fora: a triagem decide com o estado novo.
             if int(&state["run_attempt"]).is_some_and(|n| n > 1) || state["status"] != "completed" {
                 let what = format!("e o GitHub recusou a repetição ({error}), sem desfecho no tempo limite");
                 return Ok(Rerun::Moved(reason(what)));
             }
-            let forbidden = error.contains("HTTP 403") && !error.to_lowercase().contains("rate limit");
-            if forbidden || error.contains("cannot be rerun") {
+            // O `gh` diz "cannot be rerun" para qualquer 403, inclusive o de limite de uso.
+            let limited = error.to_lowercase().contains("rate limit");
+            if !limited && (error.contains("HTTP 403") || error.contains("cannot be rerun")) {
                 return Ok(Rerun::Refused(reason(format!("e o GitHub recusou a repetição ({error})"))));
             }
-            return Err(Stop::new(format!("gh run rerun {run} falhou ({}): {error}", out.code)));
+            return Err(Stop::new(failed));
         }
         job.reruns[at]["requested"] = json!(true);
         self.save(job, "ci")?;
