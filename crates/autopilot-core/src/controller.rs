@@ -324,6 +324,11 @@ enum Rerun {
     Refused(String),
 }
 
+/// Identifica o estado no diário. Leitura só para o diário: falha não para a fase.
+fn started_at(store: &Store, key: &str) -> String {
+    store.load(key).map(|state| text(&state, "started_at").to_string()).unwrap_or_default()
+}
+
 struct Loop<'a> {
     args: &'a Args,
     store: &'a Store,
@@ -340,7 +345,7 @@ impl Loop<'_> {
 
     fn phase(&self, job: &Job, attempt: &str) -> Res<Value> {
         let pr = job.pr.as_deref().unwrap_or("");
-        let started_at = text(&self.store.load(self.key)?, "started_at").to_string();
+        let started_at = started_at(self.store, self.key);
         let run = usage::Run { key: self.key.into(), started_at };
         if self.args.codex {
             let step = codex::Step {
@@ -857,6 +862,14 @@ fn execute(args: &Args) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unreadable_state_does_not_fail_the_diary_identity() {
+        let dir = std::env::temp_dir().join(format!("autopilot-started-{}", crate::codex::unique()));
+        let store = crate::state::Store { dir: dir.clone() };
+        assert_eq!(super::started_at(&store, "o/r"), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
 
     fn parse(line: &str) -> Res<Args> {

@@ -1,4 +1,5 @@
 //! Relatório de custo e detecções por fase.
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
@@ -7,7 +8,7 @@ use serde_json::Value;
 use crate::github::{origin_repo, valid_repo};
 use crate::json::{int, list, text, truthy};
 use crate::state::{Store, SCHEMA};
-use crate::{proc, usage, Res, Stop};
+use crate::{platform, proc, usage, Res, Stop};
 
 const USAGE: &str = "uso: autopilot usage [dono/repo] [--issue N]";
 
@@ -70,6 +71,15 @@ impl<'a> Pair<'a> {
     fn ran_models(&self) -> bool {
         self.any(|r| r["models"].as_object().is_some_and(|m| !m.is_empty()))
     }
+
+    fn used_codex(&self) -> bool {
+        self.any(|r| truthy(&r["models"]["codex"]))
+    }
+
+    /// Rodou modelo e o estado não tem o custo.
+    fn unpriced(&self) -> bool {
+        self.ran_models() && self.cost().is_none_or(|usd| usd <= 0.005)
+    }
 }
 
 #[derive(Default)]
@@ -92,7 +102,9 @@ impl Issue<'_> {
         {
             return "entregue";
         }
-        match rows().max_by_key(|r| text(r, "at")).map(|r| text(r, "status")) {
+        // `skipped` só vale quando não há outra linha.
+        let last = rows().max_by_key(|r| (r["status"] != "skipped", text(r, "at")));
+        match last.map(|r| text(r, "status")) {
             Some("ready") => "pronta (merge não confirmado)",
             Some("blocked") => "bloqueada",
             Some("skipped") => "pulada",
@@ -120,7 +132,7 @@ impl Issue<'_> {
             if left > 0.005 {
                 missing += left;
             }
-            if ours.is_empty() && pair.ran_models() {
+            if ours.is_empty() && (pair.unpriced() || pair.used_codex()) {
                 total.unknown += 1;
             }
         }
@@ -134,8 +146,15 @@ impl Issue<'_> {
     fn ledger_cost(&self) -> Cost {
         let mut total = Cost::default();
         for pair in self.pairs.values() {
-            let codex = pair.any(|r| truthy(&r["models"]["codex"]));
-            total.add(pair.cost().filter(|usd| !codex || *usd > 0.005));
+            if pair.unpriced() {
+                total.add(None);
+                continue;
+            }
+            total.add(pair.cost());
+            // O custo do Codex não está no valor somado.
+            if pair.used_codex() {
+                total.add(None);
+            }
         }
         total
     }
@@ -288,8 +307,12 @@ fn local_review(out: &mut String, calls: &[&Value], detail: bool) {
     if !claude.is_empty() {
         let _ = writeln!(out, "    claude: {} parecer(es), sem contagem", claude.len());
         if detail {
-            for report in claude.iter().filter_map(|s| s["report"].as_str()) {
+            for review in &claude {
+                let Some(report) = review["report"].as_str() else { continue };
                 quote(out, report);
+                if review["truncated"] == true {
+                    quote(out, "[parecer cortado]");
+                }
             }
         }
     }
@@ -429,7 +452,8 @@ pub fn render(
     if skipped > 0 {
         let _ = writeln!(out, "{skipped} linha(s) ilegível(is) pulada(s)");
     }
-    out
+    // Achados e nomes de check vêm de fora: nada de sequência de terminal.
+    out.chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect()
 }
 
 /// Estados atuais, arquivados e de `--issue` deste repo.
@@ -460,9 +484,9 @@ fn states(store: &Store, repo: &str) -> Vec<Value> {
         .collect()
 }
 
-fn merged(url: &str) -> bool {
-    let view = proc::gh().args(["pr", "view", url, "--json", "state"]).json();
-    view.is_ok_and(|pr| pr["state"] == "MERGED")
+fn merged(url: &str) -> Res<bool> {
+    let query = proc::gh().args(["pr", "view", url, "--json", "state"]).timeout(usage::gh_timeout());
+    Ok(query.json()?["state"] == "MERGED")
 }
 
 /// `autopilot usage [dono/repo] [--issue N]`.
@@ -471,8 +495,10 @@ pub fn cli(args: &[String]) -> Res<i32> {
     let (mut repo, mut only) = (None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--issue" && only.is_none() {
-            let n = args.next().and_then(|v| v.parse::<i64>().ok()).filter(|n| *n > 0);
+        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        if flag == "--issue" && only.is_none() {
+            let value = inline.or_else(|| args.next().map(String::as_str));
+            let n = value.and_then(|v| v.parse::<i64>().ok()).filter(|n| *n > 0);
             only = Some(n.ok_or_else(fail)?);
         } else if !arg.starts_with('-') && repo.is_none() {
             repo = Some(arg.clone());
@@ -487,7 +513,23 @@ pub fn cli(args: &[String]) -> Res<i32> {
     if records.is_empty() && states.is_empty() && skipped == 0 && only.is_none() {
         println!("Sem registros para {repo}.");
     } else {
-        print!("{}", render(&records, skipped, &states, &merged, only));
+        let failed = Cell::new(0);
+        let merged = |url: &str| {
+            merged(url).unwrap_or_else(|_| {
+                failed.set(failed.get() + 1);
+                false
+            })
+        };
+        let report = render(&records, skipped, &states, &merged, only);
+        // Interrompido, as consultas restantes falham: o relatório sairia errado.
+        platform::check_cancelled()?;
+        if failed.get() > 0 {
+            eprintln!(
+                "aviso: {} consulta(s) de PR falharam; entregas podem faltar no relatório",
+                failed.get()
+            );
+        }
+        print!("{report}");
     }
     Ok(0)
 }
@@ -616,6 +658,63 @@ mod tests {
         assert!(out.contains("1 com custo parcial"), "{out}");
         assert_eq!(out.matches("aaaaaaaaaaaa: tests").count(), 1, "{out}");
         assert!(out.contains("revisão local:"), "{out}");
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_terminal() {
+        let ci = json!({"kind": "ci", "id": "x", "repo": "o/r", "issue": 1, "sha": "a", "failed": ["te\u{1b}[2Jsts\u{7}"]});
+        let out = show(&[ci], &[]);
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+        assert!(out.contains("a: te [2Jsts "), "{out:?}");
+    }
+
+    #[test]
+    fn ledger_only_cost_that_ran_models_is_never_zero() {
+        let out = show(&[], &[state("o/r", vec![row(1, "blocked", 0.0)], Value::Null)]);
+        assert!(out.contains("#1 · bloqueada · indisponível"), "{out}");
+        assert!(!out.contains("US$ 0.00"), "{out}");
+        let mut mixed = row(2, "merged", 3.0);
+        mixed["models"] = json!({"codex": "m"});
+        let out = show(&[], &[state("o/r", vec![mixed], Value::Null)]);
+        assert!(out.contains("#2 · entregue · US$ 3.00 (+1 sem custo)"), "{out}");
+    }
+
+    #[test]
+    fn a_later_skipped_row_hides_nothing() {
+        let mut skipped = row(1, "skipped", 0.0);
+        skipped["at"] = json!("2027-01-02T00:00:00Z");
+        skipped["models"] = json!({});
+        let states = [
+            state("o/r", vec![row(1, "blocked", 1.0)], Value::Null),
+            state("o/r@issue-1", vec![skipped.clone()], Value::Null),
+        ];
+        let out = show(&[], &states);
+        assert!(out.contains("#1 · bloqueada"), "{out}");
+        let out = show(&[], &[state("o/r", vec![skipped], Value::Null)]);
+        assert!(out.contains("#1 · pulada"), "{out}");
+    }
+
+    #[test]
+    fn claude_cost_fully_in_the_ledger_is_not_partial() {
+        let states = [
+            state("o/r", vec![row(1, "merged", 1.0)], Value::Null),
+            state("o/r@issue-1", vec![row(1, "blocked", 2.0)], Value::Null),
+        ];
+        let out = show(&[call("a", 1, "o/r", json!(1.0), true)], &states);
+        assert!(out.contains("#1 · entregue · US$ 3.00\n"), "{out}");
+        let mut codex = row(1, "blocked", 2.0);
+        codex["models"] = json!({"codex": "m"});
+        let states = [states[0].clone(), state("o/r@issue-1", vec![codex], Value::Null)];
+        let out = show(&[call("a", 1, "o/r", json!(1.0), true)], &states);
+        assert!(out.contains("#1 · entregue · US$ 3.00 (+1 sem custo)"), "{out}");
+    }
+
+    #[test]
+    fn truncated_local_review_is_marked() {
+        let mut deliver = call("a", 1, "o/r", json!(1.0), true);
+        deliver["subagents"] = json!([{"kind": "local-review", "report": "parecer", "truncated": true}]);
+        let out = render(&[deliver], 0, &[], &|_| false, Some(1));
+        assert!(out.contains("parecer\n      [parecer cortado]"), "{out}");
     }
 
     fn total_only_diary(out: &str) {

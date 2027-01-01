@@ -189,6 +189,51 @@ class Workflow(unittest.TestCase):
         self.usage("--issue", "x", rc=64)
         self.usage("sem-barra", rc=64)
 
+    def test_usage_report_pr_query_failure_and_interruption(self):
+        import signal
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        (self.root/"pr-state-fail").touch()
+        self.assertIn("pronta (merge não confirmado)", self.usage("--issue=31"))
+        self.assertIn("1 consulta(s) de PR falharam", self.stderr)
+        (self.root/"pr-state-fail").unlink()
+        (self.root/"pr-state-hang").touch()
+        self.env["AUTOPILOT_DIARY_TIMEOUT"] = "1"
+        start = time.monotonic()
+        self.usage()
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertIn("1 consulta(s) de PR falharam", self.stderr)
+        del self.env["AUTOPILOT_DIARY_TIMEOUT"]
+        (self.root/"waiting").unlink()
+        process = subprocess.Popen([BIN, "usage"], cwd=self.repo, env=self.env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 30
+        while not (self.root/"waiting").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        process.send_signal(signal.SIGINT)
+        out, err = process.communicate(timeout=30)
+        self.assertEqual((process.returncode, out), (130, ""), err)
+
+    def test_usage_diary_queries_have_a_timeout(self):
+        for knob_name in ("reviews-hang", "slow-author"):
+            with self.subTest(knob_name):
+                self.setUp()
+                self.env["AUTOPILOT_DIARY_TIMEOUT"] = "1"
+                self.put(knob_name, "1")
+                if knob_name == "slow-author":
+                    self.put("reviews.json", json.dumps([dict(id=7, commit_id=self.env["TEST_SHA"],
+                             user=dict(login="slowpoke"), body="### Achados\n1. demo")]))
+                start = time.monotonic()
+                self.invoke("claude", "--issue", "31", "--needs-review")
+                self.assertLess(time.monotonic() - start, 20)
+                self.assertNotIn("findings", self.diary()[-1])
+
+    def test_usage_diary_refused_review_is_an_error(self):
+        (self.root/"wrong-sha").touch()
+        self.invoke("codex", "--issue", "31", "--needs-review", rc=3)
+        row = self.diary()[-1]
+        self.assertEqual((row["stage"], row["result"]), ("review", "error"))
+        self.assertFalse({"findings", "blocking"} & set(row))
+
     def test_usage_report_blocked_ci_and_bad_state(self):
         self.put("ci.json", json.dumps(dict(mode="never", runs={}, checks=[
             dict(name="tests", run=5, conclusion="FAILURE", annotations=["assert failed"])])))

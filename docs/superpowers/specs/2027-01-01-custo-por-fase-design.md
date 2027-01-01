@@ -114,7 +114,8 @@ Não grava nada. Sai 64 em argumento inválido.
 - Situação por issue: `entregue` se alguma linha do ledger for `merged`. Para issue
   sem `merged` mas com PR (caso comum de `ready`, mergeado à mão), consulta
   `gh pr view <url> --json state`: `MERGED` conta como entregue. Se continuar
-  aberto, fechado ou a consulta falhar, vale a última linha; `ready` aparece como
+  aberto, fechado ou a consulta falhar, vale a última linha (uma `skipped` só vale
+  quando não há outra); `ready` aparece como
   `pronta (merge não confirmado)`, categoria própria, nem entregue nem não
   entregue. Sem linha, `em andamento`.
 - Por issue, uma linha por `stage` e provedor: chamadas, duração somada, contagem
@@ -129,8 +130,8 @@ Não grava nada. Sai 64 em argumento inválido.
   do estado for maior que a soma deles, a diferença entra uma vez como
   `sem detalhe (ledger)`; se não for, nada é somado. Registros `counted: false` ou
   de outro `run` nunca abatem. Par com modelo no ledger ou `pending` e sem nenhum
-  registro do seu `run` (caso do Codex, sem custo no ledger) marca a issue como
-  parcial, se ela tiver registros de outros.
+  registro do seu `run` marca a issue como parcial, se ela tiver registros de
+  outros, só quando o par não tem custo ou usou Codex.
   Limite: se o laço parar entre receber o custo e gravá-lo (queda, resultado
   inválido), o registro fica e o ledger não o tem; a diferença de uma tentativa
   anterior ao diário no mesmo estado pode então sair menor.
@@ -140,7 +141,8 @@ Não grava nada. Sai 64 em argumento inválido.
   parcial e quantas entregues ficaram de fora por não ter custo nenhum; à parte, o
   custo das prontas não confirmadas e o das não entregues.
 - Issues só do ledger, sem nenhum registro: listadas à parte, com o custo do ledger
-  (indisponível no Codex), com revisão local e CI como `sem registro`. Ficam fora
+  (indisponível quando rodou modelo e o ledger não tem custo; com Codex e custo,
+  o valor conta um desconhecido), com revisão local e CI como `sem registro`. Ficam fora
   das médias e dos totais do diário e têm subtotal próprio.
 - Detecções por issue: revisão local (vereditos e bloqueantes no Codex; no Claude,
   número de pareceres, sem contagem), CI (checks falhos por SHA) e revisão no PR

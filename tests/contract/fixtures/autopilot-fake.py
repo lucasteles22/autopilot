@@ -122,6 +122,14 @@ if client == "gh":
     elif cmd == "pr list":
         print(json.dumps([pr] if (root/"open").exists() else []))
     elif cmd == "pr view":
+        if args[-1] == "state":
+            if (root/"pr-state-fail").exists():
+                print("gh: Server Error (HTTP 500)", file=sys.stderr)
+                sys.exit(1)
+            if (root/"pr-state-hang").exists():
+                import time
+                (root/"waiting").touch()
+                time.sleep(30)
         if (root/"interrupt").exists() and args[-1] == "headRefOid,statusCheckRollup":
             sys.exit(1)
         if (ci and ci.get("interrupt_after_rerun") and args[-1] == "headRefOid,statusCheckRollup"
@@ -217,6 +225,9 @@ if client == "gh":
                                   status=status, conclusion=conclusion if status == "completed" else None)))
         elif "/collaborators/" in path:
             login = path.split("/")[-2]
+            if login == "slowpoke":
+                import time
+                time.sleep(30)
             calls = int(knob("permission-calls", "0")) + 1
             (root/"permission-calls").write_text(str(calls))
             if calls > int(knob("fail-after", "999")):
@@ -234,6 +245,10 @@ if client == "gh":
         elif path == "graphql":
             print(json.dumps(dict(data=dict(repository=dict(issue=dict(lastEditedAt=knob("edited") or None))))))
         elif "--input" not in args:
+            if (path.endswith("pulls/44/reviews") and (root/"reviews-hang").exists()
+                    and "APPROVED" in knob("events").splitlines()):
+                import time
+                time.sleep(30)
             found = next((v for k, v in threads.items() if path.endswith(k)), [])
             if path.endswith("pulls/44/reviews"):
                 # A review nova só existe depois que o revisor rodou.

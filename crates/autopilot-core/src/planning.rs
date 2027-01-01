@@ -452,7 +452,7 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn scope_choice(value: &str) -> Res<Value> {
+pub fn scope_choice(value: &str) -> Res<Value> {
     let scope = Value::Object(object(value)?);
     let decision = field(&scope, "human_decision")?;
     let path = str_field(&scope, "path")?;
@@ -465,7 +465,7 @@ fn scope_choice(value: &str) -> Res<Value> {
     Ok(scope)
 }
 
-fn validate_document(value: &str, mode: &str, architectural: bool) -> Res<String> {
+pub fn validate_document(value: &str, mode: &str, architectural: bool) -> Res<String> {
     let (first, body) = value.split_once('\n').unwrap_or((value, ""));
     let path = first.strip_prefix("PATH: ").unwrap_or("");
     let expected = if architectural { "architectural" } else { "bounded" };

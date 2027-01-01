@@ -12,6 +12,12 @@ use std::path::PathBuf;
 /// Teto do parecer da revisão local guardado no diário, em caracteres.
 const REPORT_LIMIT: usize = 16000;
 
+/// Segundos por consulta ao GitHub feita só para o diário ou o relatório: a
+/// fase já foi paga e não pode ficar presa nela.
+pub fn gh_timeout() -> u64 {
+    crate::ci::env_u64("AUTOPILOT_DIARY_TIMEOUT", 15)
+}
+
 /// Identidade do estado que despachou a chamada.
 #[derive(Clone, Debug)]
 pub struct Run {

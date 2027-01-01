@@ -12,8 +12,8 @@ use crate::github::pr_info;
 use crate::json::{dumps, field, int, list, object, sorted, str_field, text};
 use crate::lock::Owner;
 use crate::planning::{
-    ancestor, branch, critique, dirty, head, plan_tasks, present, read_text, real, valid_sha, Ask, Docs,
-    Fail, Planning,
+    ancestor, branch, critique, dirty, head, plan_tasks, present, read_text, real, scope_choice, valid_sha,
+    validate_document, Ask, Docs, Fail, Planning,
 };
 use crate::state::{write_atomic, Store};
 use crate::{assets, mem, merge, platform, proc, trust, usage, Res, Stop};
@@ -30,6 +30,8 @@ struct Trail<'a> {
     issue: i64,
     phase: &'a str,
     pr: &'a str,
+    /// Commit que a revisão no PR precisa julgar.
+    sha: &'a str,
     run: &'a usage::Run,
 }
 
@@ -44,24 +46,22 @@ fn stage(phase: &str, role: &str, writable: bool) -> &'static str {
     }
 }
 
-/// `result` e os campos do parecer, conforme o formato esperado na etapa.
-fn judge(stage: &str, answer: &str) -> (String, Value) {
+/// `result` e os campos do parecer, conforme o formato esperado na etapa. O que
+/// o controlador recusa é `error`.
+fn judge(stage: &str, answer: &str, sha: &str) -> (String, Value) {
     let parsed = || object(answer).ok().map(Value::Object);
     let read = || -> Option<(Option<String>, bool, Value)> {
         match stage {
             "critic" | "local-review" => {
+                critique(answer, "code", 1).ok()?;
                 let (verdict, found, blocking) = usage::verdict_lines(answer)?;
                 Some((Some(verdict), false, json!({"findings": found, "blocking": blocking})))
             }
             "review" => {
                 let data = parsed()?;
-                let verdict = data["verdict"].as_str()?;
-                if !matches!(verdict, "APPROVED" | "REVISE" | "REJECT") {
-                    return None;
-                }
-                let blocking = data["blocking"].as_i64().filter(|b| *b >= 0)?;
-                let mut extra = json!({"blocking": blocking, "sha": data["sha"]});
-                if let Some(found) = usage::findings(text(&data, "body")) {
+                let (verdict, body, blocking) = accepted_review(&data, sha).ok()?;
+                let mut extra = json!({"blocking": blocking, "sha": sha});
+                if let Some(found) = usage::findings(body) {
                     extra["findings"] = json!(found);
                 }
                 Some((Some(verdict.into()), false, extra))
@@ -72,7 +72,9 @@ fn judge(stage: &str, answer: &str) -> (String, Value) {
             }
             "implement" => status(&parsed()?),
             // Spec e plano são Markdown; só o escopo traz `human_decision`.
-            _ => Some((None, parsed().is_some_and(|d| !d["human_decision"].is_null()), json!({}))),
+            // Spec e plano começam por `PATH:`; o resto tem de ser um escopo válido.
+            _ if validate_document(answer, "spec", false).is_ok() => Some((None, false, json!({}))),
+            _ => Some((None, !scope_choice(answer).ok()?["human_decision"].is_null(), json!({}))),
         }
     };
     match read() {
@@ -99,7 +101,7 @@ fn record(
     let chunk = std::fs::read(log).unwrap_or_default();
     let chunk = chunk.get(offset as usize..).unwrap_or_default();
     let (result, extra) = match answer {
-        Ok(answer) => judge(stage, answer),
+        Ok(answer) => judge(stage, answer, trail.sha),
         Err(stop) => (usage::outcome(stop.interrupted(), true, None, false), json!({})),
     };
     let label = Some(model(role)).filter(|m| !m.is_empty()).unwrap_or("default".into());
@@ -278,6 +280,24 @@ fn title_slug(title: &str) -> String {
     }
 }
 
+/// Veredito, corpo e bloqueantes do parecer que o controlador aceita publicar:
+/// do commit pedido, completo e coerente.
+fn accepted_review<'a>(result: &'a Value, sha: &str) -> Res<(&'a str, &'a str, i64)> {
+    let (verdict, body) = (str_field(result, "verdict")?, str_field(result, "body")?);
+    let blocking = field(result, "blocking")?.as_i64().filter(|b| *b >= 0);
+    let complete = result["sha"] == sha
+        && matches!(verdict, "APPROVED" | "REVISE" | "REJECT")
+        && body.contains(&format!("**Veredito: {verdict}**"))
+        && body.contains("### Achados")
+        && body.contains("### O que foi conferido");
+    let Some(blocking) = blocking.filter(|b| complete && (verdict == "APPROVED") == (*b == 0)) else {
+        return Err(Stop::new("Revisão incompleta ou de outro commit."));
+    };
+    field(result, "comments")?;
+    field(result, "replies")?;
+    Ok((verdict, body, blocking))
+}
+
 /// Revisão do PR em sessão de leitura. O controlador publica o parecer e o
 /// status, e só se o SHA não mudou durante a revisão.
 fn review(trail: Trail, round: i64, context: &str, log: &Path) -> Res<Value> {
@@ -313,24 +333,14 @@ fn review(trail: Trail, round: i64, context: &str, log: &Path) -> Res<Value> {
          {context}\n{diff}\n{}",
         dumps(&threads)
     );
-    let answer = ask(trail, &prompt, "review", log, &std::env::current_dir()?, false, None)?;
+    let answer =
+        ask(Trail { sha: &sha, ..trail }, &prompt, "review", log, &std::env::current_dir()?, false, None)?;
     let result = Value::Object(object(&answer)?);
-    let (verdict, body) = (str_field(&result, "verdict")?, str_field(&result, "body")?);
-    let blocking = field(&result, "blocking")?.as_i64().filter(|b| *b >= 0);
-    let complete = result["sha"] == sha.as_str()
-        && matches!(verdict, "APPROVED" | "REVISE" | "REJECT")
-        && body.contains(&format!("**Veredito: {verdict}**"))
-        && body.contains("### Achados")
-        && body.contains("### O que foi conferido");
-    let Some(blocking) = blocking.filter(|b| complete && (verdict == "APPROVED") == (*b == 0)) else {
-        return Err(Stop::new("Revisão incompleta ou de outro commit."));
-    };
+    let (verdict, body, blocking) = accepted_review(&result, &sha)?;
     if current()? != sha {
         return Err(Stop::new("SHA alterado durante a revisão. Nenhuma aprovação publicada."));
     }
 
-    field(&result, "comments")?;
-    field(&result, "replies")?;
     let mut comments = Vec::new();
     for c in list(&result, "comments") {
         comments.push(json!({"path": field(c, "path")?, "line": field(c, "line")?,
@@ -633,7 +643,7 @@ pub fn run(store: &Store, step: &Step) -> Res<Value> {
         }
     };
     let context = dumps(&sorted(&details));
-    let trail = Trail { store, repo, issue, phase: step.name, pr: step.pr, run: step.run };
+    let trail = Trail { store, repo, issue, phase: step.name, pr: step.pr, sha: "", run: step.run };
     if step.name == "review" {
         let verdict = review(trail, step.round, &context, &log)?;
         add(&mut result, verdict);
@@ -699,6 +709,32 @@ pub fn blocking(result: &Value) -> Res<i64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn refused_answers_are_errors() {
+        let sha = "a".repeat(40);
+        let body = "**Veredito: APPROVED**\n### Achados\n1. x\n### O que foi conferido\ny";
+        let review = |sha: &str, body: &str, blocking: i64| {
+            json!({"sha": sha, "verdict": "APPROVED", "blocking": blocking, "body": body, "comments": [], "replies": []})
+                .to_string()
+        };
+        assert_eq!(judge("review", &review(&sha, body, 0), &sha).0, "APPROVED");
+        let refused = [
+            ("review", review(&"b".repeat(40), body, 0)),
+            ("review", review(&sha, "### Achados\n1. x", 0)),
+            ("review", review(&sha, body, 1)),
+            ("critic", "VERDICT: APPROVED\n- A: x.".into()),
+            ("local-review", "VERDICT: REVISE\n- (nota) B: y.".into()),
+            ("planning", r#"{"path": "huge", "approach": "a", "human_decision": null}"#.into()),
+            ("planning", "sem escopo".into()),
+        ];
+        for (stage, answer) in refused {
+            assert_eq!(judge(stage, &answer, &sha), ("error".into(), json!({})), "{stage}: {answer}");
+        }
+        let scope = r#"{"path": "bounded", "approach": "a", "human_decision": null}"#;
+        assert_eq!(judge("planning", scope, "").0, "ok");
+        assert_eq!(judge("planning", "PATH: bounded\n# spec", "").0, "ok");
+    }
     use super::*;
 
     #[test]
