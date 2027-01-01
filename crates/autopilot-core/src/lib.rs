@@ -21,6 +21,7 @@ pub mod platform;
 pub mod proc;
 pub mod state;
 pub mod trust;
+pub mod usage;
 pub mod watch;
 
 pub use error::{Res, Stop};
