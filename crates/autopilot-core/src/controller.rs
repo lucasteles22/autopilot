@@ -862,6 +862,8 @@ fn execute(args: &Args) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn unreadable_state_does_not_fail_the_diary_identity() {
         let dir = std::env::temp_dir().join(format!("autopilot-started-{}", crate::codex::unique()));
@@ -869,8 +871,6 @@ mod tests {
         assert_eq!(super::started_at(&store, "o/r"), "");
         let _ = std::fs::remove_dir_all(dir);
     }
-
-    use super::*;
 
     fn parse(line: &str) -> Res<Args> {
         Args::parse(&line.split_whitespace().map(str::to_string).collect::<Vec<_>>())

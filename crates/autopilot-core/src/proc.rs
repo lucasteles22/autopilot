@@ -21,6 +21,12 @@ impl Output {
         self.code == 0
     }
 
+    /// `false` quando o processo nem chegou a ser disparado: o 127 de
+    /// [`Run::output`] traz o motivo em stderr.
+    pub fn launched(&self) -> bool {
+        self.code != 127 || self.stderr.is_empty()
+    }
+
     /// stdout sem as quebras finais, como `$(...)` no shell.
     pub fn line(&self) -> &str {
         self.stdout.trim_end_matches(['\n', '\r'])

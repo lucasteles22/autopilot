@@ -2,7 +2,7 @@
 
 use crate::claude::critic_rounds;
 use crate::codex::unique;
-use crate::json::{dumps, int, list, text};
+use crate::json::{dumps, flat, int, list, text};
 use crate::state::{now, slug, Store};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -163,19 +163,23 @@ pub fn codex_tokens(chunk: &str) -> Value {
 
 pub fn is_local_review(description: &str) -> bool {
     let d = description.to_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| d.contains(w));
-    d.contains("re-review")
-        || d.starts_with("review")
-        || d.starts_with("revis")
-        || (has(&["review", "revis"]) && !has(&["fix", "apply", "address", "implement", "corrig"]))
-}
-
-/// Texto de um `tool_result`: string ou lista de blocos.
-fn flat(content: &Value) -> String {
-    match content {
-        Value::Array(parts) => parts.iter().map(|p| text(p, "text")).collect(),
-        other => other.as_str().unwrap_or("").to_string(),
+    if d.contains("re-review") || d.starts_with("review") || d.starts_with("revis") {
+        return true;
     }
+    let words: Vec<_> = d.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let Some(at) = words.iter().position(|w| w.starts_with("review") || w.starts_with("revis")) else {
+        return false;
+    };
+    // Palavra inteira: `implementation` é o objeto da revisão, não uma correção.
+    let fix = |w: &str| matches!(w, "fix" | "fixes" | "fixing");
+    let act = |w: &&str| {
+        fix(w)
+            || matches!(*w, "apply" | "address" | "implement")
+            || w.starts_with("corrig")
+            || w.starts_with("corrij")
+    };
+    // Corrigir achados: o verbo vem antes de "review", ou "fix" logo depois.
+    !words[..at].iter().any(act) && !words.get(at + 1).is_some_and(|w| fix(w))
 }
 
 /// Crítico e revisões locais despachados numa sessão Claude.
@@ -292,10 +296,21 @@ mod tests {
             "Review the fix commit",
             "Revisão final da branch",
             "Final code review",
+            "Final implementation review",
+            "Code review of Task 2 implementation",
+            "Final review of entire implementation",
+            "Final review of the bug fix",
         ] {
             assert!(is_local_review(yes), "{yes}");
         }
-        for no in ["Fix final review findings", "Final-review fix wave", "Implement Task 2"] {
+        for no in [
+            "Fix final review findings",
+            "Final-review fix wave",
+            "Implement Task 2",
+            "Address code review comments",
+            "Corrigir achados da revisão",
+            "Task 2 review fixes",
+        ] {
             assert!(!is_local_review(no), "{no}");
         }
     }

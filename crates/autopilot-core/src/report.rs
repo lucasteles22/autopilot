@@ -318,33 +318,61 @@ fn local_review(out: &mut String, calls: &[&Value], detail: bool) {
     }
 }
 
+/// Uma detecção da revisão no PR e o que o diário acrescenta a ela.
+struct Review<'a> {
+    verdict: &'a str,
+    sha: &'a str,
+    line: String,
+    extra: String,
+    /// Já casada com um registro do diário.
+    logged: bool,
+}
+
+impl<'a> Review<'a> {
+    fn new(source: &'a Value, verdict: &'a str, lead: &str, tail: &str) -> Self {
+        let count = int(&source["blocking"]).map_or("?".into(), |n| n.to_string());
+        let sha = text(source, "sha");
+        let line = format!("    {lead}{verdict}, {count} bloqueante(s), {}{tail}\n", short(sha));
+        Review { verdict, sha, line, extra: String::new(), logged: false }
+    }
+}
+
+/// Rodadas do ledger mais as revisões que só o diário tem (a fase avulsa não
+/// grava rodada); os achados ficam sob a revisão que os produziu.
 fn pr_review(out: &mut String, issue: &Issue, detail: bool) {
-    let mut lines: Vec<String> = Vec::new();
+    let mut reviews: Vec<Review> = Vec::new();
     for entry in issue.pairs.values().flat_map(Pair::entries) {
-        for review in list(entry, "review") {
-            let count = int(&review["blocking"]).map_or("?".into(), |n| n.to_string());
-            let line = format!(
-                "    rodada {} {}, {count} bloqueante(s), {}\n",
-                review["round"],
-                text(review, "verdict"),
-                short(text(review, "sha"))
-            );
-            if !lines.contains(&line) {
-                lines.push(line);
+        for source in list(entry, "review") {
+            let lead = format!("rodada {} ", source["round"]);
+            let review = Review::new(source, text(source, "verdict"), &lead, "");
+            if !reviews.iter().any(|r| r.line == review.line) {
+                reviews.push(review);
             }
         }
     }
-    let mut body = lines.concat();
     for call in issue.calls.iter().filter(|c| c["stage"] == "review") {
-        if !matches!(text(call, "result"), "APPROVED" | "REVISE" | "REJECT") {
+        let verdict = text(call, "result");
+        if !matches!(verdict, "APPROVED" | "REVISE" | "REJECT") {
             continue;
         }
+        let sha = text(call, "sha");
+        // Sem `run` a chamada não passou pela fila: não é rodada do ledger.
+        let found = reviews
+            .iter()
+            .position(|r| !call["run"].is_null() && !r.logged && r.verdict == verdict && r.sha == sha);
+        let index = found.unwrap_or_else(|| {
+            reviews.push(Review::new(call, verdict, "", " (sem rodada no ledger)"));
+            reviews.len() - 1
+        });
+        let review = &mut reviews[index];
+        review.logged = true;
         if call["findings"].is_null() {
-            let _ = writeln!(body, "    achados indisponíveis ({})", text(call, "url"));
+            let _ = writeln!(review.extra, "      achados indisponíveis ({})", text(call, "url"));
         } else if detail {
-            quote_findings(&mut body, call);
+            quote_findings(&mut review.extra, call);
         }
     }
+    let body: String = reviews.iter().flat_map(|r| [r.line.as_str(), r.extra.as_str()]).collect();
     let empty = if body.is_empty() { " sem registro" } else { "" };
     let _ = write!(out, "  revisão no PR:{empty}\n{body}");
 }
@@ -715,6 +743,53 @@ mod tests {
         deliver["subagents"] = json!([{"kind": "local-review", "report": "parecer", "truncated": true}]);
         let out = render(&[deliver], 0, &[], &|_| false, Some(1));
         assert!(out.contains("parecer\n      [parecer cortado]"), "{out}");
+    }
+
+    fn review(id: &str, run: &str, verdict: &str, sha: &str, finding: &str) -> Value {
+        let mut record = call(id, 1, run, json!(1.0), false);
+        record["stage"] = json!("review");
+        record["result"] = json!(verdict);
+        record["blocking"] = json!(2);
+        record["sha"] = json!(sha);
+        record["findings"] = json!([finding]);
+        record
+    }
+
+    #[test]
+    fn standalone_review_is_a_detection() {
+        let mut alone = review("a", "o/r", "REVISE", "aaaaaaaaaaaaaaaa", "1. quebra");
+        alone["run"] = Value::Null;
+        let out = show(std::slice::from_ref(&alone), &[]);
+        assert!(
+            out.contains(
+                "revisão no PR:\n    REVISE, 2 bloqueante(s), aaaaaaaaaaaa (sem rodada no ledger)\n"
+            ),
+            "{out}"
+        );
+        let out = render(&[alone], 0, &[], &|_| false, Some(1));
+        assert!(out.contains("(sem rodada no ledger)\n      1. quebra\n"), "{out}");
+    }
+
+    #[test]
+    fn findings_stay_under_their_round() {
+        let mut done = row(1, "merged", 2.0);
+        done["review"] = json!([
+            {"round": 1, "verdict": "REVISE", "blocking": 2, "sha": "aaaaaaaaaaaaaaaa"},
+            {"round": 2, "verdict": "APPROVED", "blocking": 0, "sha": "bbbbbbbbbbbbbbbb"},
+        ]);
+        let records = [
+            review("a", "o/r", "REVISE", "aaaaaaaaaaaaaaaa", "1. quebra"),
+            review("b", "o/r", "APPROVED", "bbbbbbbbbbbbbbbb", "1. (nota) nome"),
+        ];
+        let out = render(&records, 0, &[state("o/r", vec![done], Value::Null)], &|_| false, Some(1));
+        assert!(
+            out.contains(
+                "    rodada 1 REVISE, 2 bloqueante(s), aaaaaaaaaaaa\n      1. quebra\n    \
+                 rodada 2 APPROVED, 0 bloqueante(s), bbbbbbbbbbbb\n      1. (nota) nome\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("sem rodada no ledger"), "{out}");
     }
 
     fn total_only_diary(out: &str) {

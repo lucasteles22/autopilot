@@ -77,8 +77,7 @@ class Workflow(unittest.TestCase):
                 review = rows[-1]
                 # reviews-old.json (gravada antes da execução, mesmo SHA) nunca é herdada.
                 self.assertEqual((review["phase"], review["result"], review["blocking"]), ("review", "APPROVED", 0))
-                self.assertEqual((review["findings"], review["sha"]), (["1. demo"], self.env["TEST_SHA"]) if provider == "claude"
-                                 else (["1. demo"], review["sha"]))
+                self.assertEqual((review["findings"], review["sha"]), (["1. demo"], self.ledger()["review"][-1]["sha"]))
                 self.assertTrue(all(r["run"]["key"] == "fixture/demo@issue-31" and r["counted"] for r in rows))
                 if provider == "claude":
                     self.assertEqual([r["phase"] for r in rows], ["deliver", "review"])
@@ -89,6 +88,15 @@ class Workflow(unittest.TestCase):
                     self.assertEqual([r["stage"] for r in rows],
                                      ["planning", "planning", "critic", "implement", "local-review", "review"])
                     self.assertTrue(all(r["cost_usd"] is None and r["tokens"]["input"] == 50 for r in rows))
+
+    def test_usage_diary_never_inherits_an_old_review(self):
+        # Só a review antiga existe no SHA: a desta rodada não foi publicada.
+        self.put("reviews-old.json", json.dumps([dict(id=6, commit_id=self.env["TEST_SHA"],
+                 user=dict(login="maintainer"), body="### Achados\n1. antigo")]))
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        review = self.diary()[-1]
+        self.assertEqual((review["phase"], review["result"]), ("review", "APPROVED"))
+        self.assertNotIn("findings", review)
 
     def test_usage_diary_limits_and_errors(self):
         for knob_name, counted in (("usage-limit", False), ("exit-code", True)):

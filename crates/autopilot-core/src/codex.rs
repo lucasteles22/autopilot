@@ -166,8 +166,7 @@ fn ask(
     let started = Instant::now();
     let out = run.output();
     let seconds = started.elapsed().as_secs();
-    // 127 com stderr: o processo nem chegou a ser disparado.
-    let launched = !matches!(&out, Ok(o) if o.code == 127 && !o.stderr.is_empty());
+    let launched = !matches!(&out, Ok(o) if !o.launched());
     let answer = out.and_then(|out| {
         if out.timed_out {
             return Err(Stop::new(format!("Codex excedeu {limit}s. Retome após verificar {errors}")));
@@ -709,6 +708,7 @@ pub fn blocking(result: &Value) -> Res<i64> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
     fn refused_answers_are_errors() {
@@ -735,7 +735,6 @@ mod tests {
         assert_eq!(judge("planning", scope, "").0, "ok");
         assert_eq!(judge("planning", "PATH: bounded\n# spec", "").0, "ok");
     }
-    use super::*;
 
     #[test]
     fn slug_follows_the_orchestrator_rule() {

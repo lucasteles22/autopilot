@@ -149,6 +149,10 @@ Limites:
   comentário sem `path` ou `line`, plano sem tarefas) ainda pode aparecer no
   diário como válido.
 - Um processo morto com SIGKILL não registra a chamada.
+- No Claude, a revisão local é reconhecida pela descrição do subagente: precisa
+  citar `review` ou `revis`, e pedidos de correção (`fix`, `apply`, `address`,
+  `implement`, `corrig` antes disso, ou `fix` logo depois) ficam de fora. Uma
+  descrição fora desse padrão pode ser contada errado ou não aparecer.
 - O Codex não informa custo em USD. Custo desconhecido aparece como
   `indisponível` ou `(+N sem custo)`, nunca como zero.
 - O Claude não separa planejamento e implementação, e o custo dos subagentes já

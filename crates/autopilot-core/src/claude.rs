@@ -10,7 +10,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::ci::{self, env_u64};
-use crate::json::{dumps, int, list, num, stream, text};
+use crate::json::{dumps, flat, int, list, num, stream, text};
 use crate::lock::PhaseLock;
 use crate::state::{home, Store};
 use crate::{assets, github, mem, merge, platform, proc, trust, usage, Res, Stop};
@@ -289,8 +289,7 @@ impl Phase<'_> {
         let out = run.output();
         drop(sampler);
         let seconds = started.elapsed().as_secs();
-        // 127 com stderr: o processo nem chegou a ser disparado.
-        let launched = !matches!(&out, Ok(o) if o.code == 127 && !o.stderr.is_empty());
+        let launched = !matches!(&out, Ok(o) if !o.launched());
         let code = out.as_ref().ok().map(|o| o.code);
         let line = out.map_err(Halt::from).and_then(|out| self.settle(out.code, limit, &sha));
         if launched {
@@ -671,10 +670,6 @@ fn evidence(raw: &str, events: &Option<Vec<Value>>) -> Option<String> {
 pub fn critic_rounds(raw: &str) -> Value {
     let Some(events) = stream(raw) else { return json!([]) };
     let content = |event: &Value| list(&event["message"], "content").to_vec();
-    let flat = |v: &Value| match v {
-        Value::Array(parts) => parts.iter().map(|p| text(p, "text")).collect::<String>(),
-        other => other.as_str().unwrap_or("").to_string(),
-    };
     let mut answers: Vec<(Value, String)> = events
         .iter()
         .filter(|e| e["type"] == "system" && e["subtype"] == "task_notification")
