@@ -301,6 +301,8 @@ bad 'custo string'     '{"issue":41,"pr":"x","cost_usd":"1","step":"ci","review_
 bad 'review string'    '{"issue":41,"pr":"x","cost_usd":1,"step":"ci","review_round":1,"fix_count":0,"review":"nada"}'
 bad 'critic string'    '{"issue":41,"pr":"x","cost_usd":1,"step":"ci","review_round":1,"fix_count":0,"review":[],"critic":"x"}'
 bad 'models array'     '{"issue":41,"pr":"x","cost_usd":1,"step":"ci","review_round":1,"fix_count":0,"review":[],"models":[]}'
+bad 'reruns string'    '{"issue":41,"pr":"x","cost_usd":1,"step":"ci","review_round":1,"fix_count":0,"review":[],"reruns":"x"}'
+bad 'reruns não objeto' '{"issue":41,"pr":"x","cost_usd":1,"step":"ci","review_round":1,"fix_count":0,"review":[],"reruns":[{},1]}'
 bad 'issue fora da cabeça' '{"issue":42,"pr":"http://x/42","cost_usd":1,"step":"ci","review_round":1,"fix_count":0,"review":[]}'
 assert_eq "recusas não alteraram o pendente" "$("$S" pending "$REPON" | jq -r '.review_round')" "2"
 # Limites aceitos.
@@ -336,6 +338,7 @@ rec_bad 'review objeto'  '{"issue":51,"status":"merged","pr":"x","cost_usd":1,"r
 rec_bad 'fixes string'   '{"issue":51,"status":"merged","pr":"x","cost_usd":1,"fixes":"1"}'
 rec_bad 'fixes fracionário' '{"issue":51,"status":"merged","pr":"x","cost_usd":1,"fixes":1.5}'
 rec_bad 'fixes negativo' '{"issue":51,"status":"merged","pr":"x","cost_usd":1,"fixes":-1}'
+rec_bad 'reruns string'  '{"issue":51,"status":"merged","pr":"x","cost_usd":1,"reruns":"x"}'
 rec_bad 'models string'  '{"issue":51,"status":"merged","pr":"x","cost_usd":1,"models":"opus"}'
 rec_bad 'models array'   '{"issue":51,"status":"merged","pr":"x","cost_usd":1,"models":[]}'
 assert_eq "recusas do record não drenaram a fila" "$(jq -r '.queue[0].n' "$FN")" "51"

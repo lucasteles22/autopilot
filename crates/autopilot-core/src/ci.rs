@@ -96,8 +96,10 @@ pub fn actions_ids(repo: &str, check: &Value) -> Option<(u64, u64)> {
     Some((found[1].parse().ok()?, found[2].parse().ok()?))
 }
 
-/// Mensagens que o próprio GitHub emite quando a falha é dele. Nunca vêm do
-/// log, que um teste pode imitar.
+/// Mensagens que o próprio GitHub emite quando a falha é dele. Um passo pode
+/// imitá-las com `::error::`; protege exigir que todas as anotações sejam de
+/// infraestrutura (um passo que falha costuma somar a do código de saída). No
+/// pior caso há uma repetição a mais e um bloqueio, nunca um merge.
 pub fn infra_message(message: &str) -> bool {
     let pattern = concat!(
         r"^(The (hosted|self-hosted) runner: .+ lost communication with the server",

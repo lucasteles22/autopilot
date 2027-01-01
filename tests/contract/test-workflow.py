@@ -751,6 +751,19 @@ class Workflow(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assert_evidence(self.prompts()[-1])
 
+    def test_fix_context_carries_external_ci(self):
+        url = "https://ci.example.com/builds/9"
+        for state in ("FAILURE", "ERROR"):
+            with self.subTest(state):
+                self.setUp()
+                self.ci(checks=[dict(context="external/ci", state=state, url=url)])
+                self.invoke("claude", "--issue", "31", "--needs-review")
+                self.assertNotIn("rerun", self.trace())
+                fix = next(s for s in self.prompts() if "--address-review" in s["prompt"])
+                check = json.loads(fix["context"])["ci"][0]
+                self.assertEqual((check["name"], check["conclusion"], check["url"]),
+                                 ("external/ci", state, url))
+
     def test_wrong_sha(self):
         (self.root/"wrong-sha").touch()
         (self.root/"open").touch()

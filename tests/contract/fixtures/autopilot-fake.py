@@ -63,7 +63,10 @@ def save_ci():
 
 if ci:
     fixed = "fix" in knob("events").splitlines()
+    # Com "context", o check é de um CI externo (StatusContext).
     pr["statusCheckRollup"][:1] = [dict(
+        __typename="StatusContext", context=c["context"], targetUrl=c["url"],
+        state="SUCCESS" if fixed else c["state"]) if "context" in c else dict(
         __typename="CheckRun", name=c["name"], status="COMPLETED",
         conclusion="SUCCESS" if fixed else c["conclusion"],
         detailsUrl=f"https://github.com/fixture/demo/actions/runs/{c['run']}/job/"
@@ -79,7 +82,7 @@ def advance_ci():
     save_ci()
     shown = []
     for check in pr["statusCheckRollup"]:
-        source = next((c for c in ci["checks"] if c["name"] == check.get("name")), None)
+        source = next((c for c in ci["checks"] if c.get("name") and c["name"] == check.get("name")), None)
         if source and source["name"] in step.get("hide", []):
             continue
         if source:
