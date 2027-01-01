@@ -157,6 +157,53 @@ class Workflow(unittest.TestCase):
         self.assertEqual((row["stage"], row["result"], row["blocking"]), ("local-review", "REJECT", 1))
         self.assertEqual(row["findings"], ["- Regressão: não publicar."])
 
+    def usage(self, *args, rc=0):
+        result = subprocess.run([BIN, "usage", *args], cwd=self.repo, env=self.env, text=True,
+                                capture_output=True, timeout=45)
+        self.assertEqual(result.returncode, rc, result.stdout+result.stderr)
+        self.stderr = result.stderr
+        return result.stdout
+
+    def test_usage_report(self):
+        for provider in ("claude", "codex"):
+            with self.subTest(provider):
+                self.setUp()
+                self.invoke(provider, "--issue", "31", "--needs-review")
+                out = self.usage()
+                self.assertIn("pronta (merge não confirmado)", out)
+                self.assertIn("revisão no PR", out)
+                for phase in (("deliver (claude)", "review (claude)") if provider == "claude"
+                              else ("planning (codex)", "implement (codex)", "review (codex)")):
+                    self.assertIn(phase, out)
+                (self.root/"merged").touch()
+                self.assertIn("#31 · entregue", self.usage())
+                if provider == "codex":
+                    self.assertIn("1. demo", self.usage("--issue", "31"))
+        self.setUp()
+        self.assertIn("Sem registros para fixture/demo.", self.usage())
+        # Duas execuções: o estado da primeira é arquivado e continua contando.
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        self.assertTrue(list(self.state.glob("fixture-demo-issue-31.*.json")))
+        self.assertNotIn("sem detalhe", self.usage())
+        self.usage("--issue", "x", rc=64)
+        self.usage("sem-barra", rc=64)
+
+    def test_usage_report_blocked_ci_and_bad_state(self):
+        self.put("ci.json", json.dumps(dict(mode="never", runs={}, checks=[
+            dict(name="tests", run=5, conclusion="FAILURE", annotations=["assert failed"])])))
+        self.invoke("claude", "--issue", "31", "--needs-review")
+        (self.state/"quebrado.json").write_text("{")
+        out = self.usage()
+        self.assertIn(": tests", out)
+        self.assertIn("quebrado.json", self.stderr)
+        self.setUp()
+        (self.root/"reject-code").touch()
+        self.invoke("codex", "--issue", "31")
+        out = self.usage()
+        self.assertIn("#31 · bloqueada", out)
+        self.assertIn("Não entregues", out)
+
     def test_third_party_comments_never_reach_the_prompt(self):
         for provider in ("claude", "codex"):
             with self.subTest(provider):

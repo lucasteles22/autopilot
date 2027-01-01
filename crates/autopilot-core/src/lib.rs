@@ -19,6 +19,7 @@ pub mod order;
 pub mod planning;
 pub mod platform;
 pub mod proc;
+pub mod report;
 pub mod state;
 pub mod trust;
 pub mod usage;

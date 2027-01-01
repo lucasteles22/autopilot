@@ -134,6 +134,39 @@ de novo com `--issue N`.
 issue. `--once` imprime uma vez, `--no-notify` silencia. Os logs de cada fase ficam
 em `~/.claude/state/autopilot/logs`.
 
+## Custo por fase
+
+`autopilot usage [dono/repo] [--issue N]` mostra, por issue, o custo, o tempo e
+os tokens de cada fase e o que cada revisão e o CI detectaram. Sem `dono/repo`
+vale o `origin`. Com `--issue N` saem só essa issue, os achados e os logs. Os
+dados vêm do diário (`~/.claude/state/autopilot/usage`) e dos estados; a
+confirmação de merge usa o `gh`.
+
+Limites:
+
+- Um processo morto com SIGKILL não registra a chamada.
+- O Codex não informa custo em USD. Custo desconhecido aparece como
+  `indisponível` ou `(+N sem custo)`, nunca como zero.
+- O Claude não separa planejamento e implementação, e o custo dos subagentes já
+  está no da fase.
+- CI verde, falha de infraestrutura e CI não alcançado não geram registro.
+- `sem detalhe (ledger)` é custo do estado que o diário não detalha, como o
+  anterior à existência dele.
+
+Para comparar, olhe juntos o custo, o tempo e as detecções de cada fase. A média
+considera só as entregues com algum custo conhecido, e o parêntese ao lado dela
+diz quantas estão incompletas ou de fora. Issues bloqueadas e prontas não
+confirmadas têm linha própria: uma média baixa com muitas delas não é economia.
+Poucas issues, ou issues de tamanhos muito diferentes, não permitem conclusão.
+
+Um experimento futuro (por exemplo, dispensar uma revisão) só deve valer com
+todas estas condições:
+
+- é opt-in;
+- cobre mudança circunscrita, com critérios verificáveis e checks configurados;
+- mantém a revisão independente do SHA no PR;
+- não toca o fluxo arquitetural.
+
 ## Estado e travas
 
 O estado fica em `~/.claude/state/autopilot`, também para o Codex. É isso que
