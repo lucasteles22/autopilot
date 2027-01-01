@@ -69,6 +69,14 @@ pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 /// Verdade segundo o jq: só `null` e `false` são falsos.
+/// Texto de um `tool_result`: string ou lista de blocos.
+pub fn flat(content: &Value) -> String {
+    match content {
+        Value::Array(parts) => parts.iter().map(|p| text(p, "text")).collect(),
+        other => other.as_str().unwrap_or("").to_string(),
+    }
+}
+
 pub fn truthy(value: &Value) -> bool {
     !matches!(value, Value::Null | Value::Bool(false))
 }

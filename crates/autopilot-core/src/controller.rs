@@ -14,7 +14,7 @@ use crate::order::{self, Mode};
 use crate::planning::{retry_material, seed_retry};
 use crate::state::Store;
 use crate::trust::{self, Trust, Verdict};
-use crate::{ci, claude, codex, merge, platform, proc, Res, Stop};
+use crate::{ci, claude, codex, merge, platform, proc, usage, Res, Stop};
 
 const EXCLUDED: [&str; 6] = ["blocked", "wontfix", "question", "epic", "duplicate", "needs-human"];
 const REVIEWS: i64 = 3;
@@ -324,6 +324,11 @@ enum Rerun {
     Refused(String),
 }
 
+/// Identifica o estado no diário. Leitura só para o diário: falha não para a fase.
+fn started_at(store: &Store, key: &str) -> String {
+    store.load(key).map(|state| text(&state, "started_at").to_string()).unwrap_or_default()
+}
+
 struct Loop<'a> {
     args: &'a Args,
     store: &'a Store,
@@ -340,6 +345,8 @@ impl Loop<'_> {
 
     fn phase(&self, job: &Job, attempt: &str) -> Res<Value> {
         let pr = job.pr.as_deref().unwrap_or("");
+        let started_at = started_at(self.store, self.key);
+        let run = usage::Run { key: self.key.into(), started_at };
         if self.args.codex {
             let step = codex::Step {
                 repo: self.repo,
@@ -348,12 +355,13 @@ impl Loop<'_> {
                 pr,
                 round: job.round,
                 attempt,
+                run: &run,
             };
             return codex::run(self.store, &step);
         }
         let pr = if matches!(job.step.as_str(), "review" | "fix") { pr } else { "" };
         let round = if job.step == "review" { job.round.to_string() } else { String::new() };
-        claude::run(&job.issue.to_string(), &job.step, pr, &round)
+        claude::run(&job.issue.to_string(), &job.step, pr, &round, Some(&run))
     }
 
     /// Espera o CI e grava o passo seguinte. Falha de infraestrutura é repetida
@@ -376,6 +384,8 @@ impl Loop<'_> {
             let why = if verdict["ci"] == "red" {
                 match ci::triage(self.repo, &info, &job.reruns)? {
                     Triage::Fix => {
+                        let red = json!({"kind": "ci", "issue": job.issue, "sha": sha, "failed": verdict["failed"]});
+                        usage::append(self.store, self.repo, red);
                         self.save(job, "fix")?;
                         return Ok(None);
                     }
@@ -853,6 +863,14 @@ fn execute(args: &Args) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_state_does_not_fail_the_diary_identity() {
+        let dir = std::env::temp_dir().join(format!("autopilot-started-{}", crate::codex::unique()));
+        let store = crate::state::Store { dir: dir.clone() };
+        assert_eq!(super::started_at(&store, "o/r"), "");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn parse(line: &str) -> Res<Args> {
         Args::parse(&line.split_whitespace().map(str::to_string).collect::<Vec<_>>())

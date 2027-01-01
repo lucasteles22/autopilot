@@ -2,7 +2,7 @@ mod doctor;
 mod install;
 mod update;
 
-use autopilot_core::{assets, ci, claude, controller, merge, platform, state, watch, Res, Stop};
+use autopilot_core::{assets, ci, claude, controller, merge, platform, report, state, watch, Res, Stop};
 
 const HELP: &str = "\
 Autopilot: trabalha issues do GitHub até o merge com Claude Code ou Codex.
@@ -20,6 +20,7 @@ uso: autopilot <comando> [opções]
   run --provider <claude|codex> [opções]
                                 executa, retoma ou simula uma fila
   watch [--once] [--no-notify]  mostra o andamento ao vivo
+  usage [dono/repo] [--issue N]  custo e detecções por fase
 
   state | phase | ci | merge    passos avulsos do controlador
 ";
@@ -35,6 +36,7 @@ fn dispatch(args: &[String]) -> Res<i32> {
         "run" => controller::cli(rest),
         "watch" => watch::cli(rest),
         "state" => state::cli(rest),
+        "usage" => report::cli(rest),
         "phase" => single(claude::cli(rest)),
         "ci" => single(ci::cli(rest)),
         "merge" => single(merge::cli(rest)),

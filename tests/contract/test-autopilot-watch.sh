@@ -193,6 +193,8 @@ assert_eq "e o pmset (3 s) nem é chamado" "$(wc -l < "$B/pmset.calls" | tr -d '
 
 novo; estado deliver; atras 1200 "$SF"; bash_ev "git push" > "$LOGS/issue-7-deliver.log"
 energia 900 Sleep x; energia 600 Wake x; acordou 600
+# A tela existe antes do laço: sem o arquivo, o grep não conta e a espera acaba na hora.
+: > "$B/tela"
 sh "$W" --no-notify > "$B/tela" 2>&1 & WPID=$!
 i=0; while [ "$i" -lt 50 ] && [ "$(grep -c dormindo "$B/tela" 2>/dev/null)" -lt 3 ]; do sleep 0.2; i=$((i + 1)); done
 assert_eq "ao vivo, pmset roda uma vez por despertar" "$(grep -c dormindo "$B/tela") $(wc -l < "$B/pmset.calls" | tr -d ' ')" "3 1"

@@ -2,7 +2,7 @@
 //! local e publicação, com uma sessão nova do Codex por etapa.
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde_json::{json, Value};
@@ -12,19 +12,119 @@ use crate::github::pr_info;
 use crate::json::{dumps, field, int, list, object, sorted, str_field, text};
 use crate::lock::Owner;
 use crate::planning::{
-    ancestor, branch, critique, dirty, head, plan_tasks, present, read_text, real, valid_sha, Ask, Docs,
-    Fail, Planning,
+    ancestor, branch, critique, dirty, head, plan_tasks, present, read_text, real, scope_choice, valid_sha,
+    validate_document, Ask, Docs, Fail, Planning,
 };
 use crate::state::{write_atomic, Store};
-use crate::{assets, mem, merge, proc, trust, Res, Stop};
+use crate::{assets, mem, merge, platform, proc, trust, usage, Res, Stop};
 
 fn model(role: &str) -> String {
     std::env::var(format!("AUTOPILOT_CODEX_{}_MODEL", role.to_uppercase())).unwrap_or_default()
 }
 
+/// A fase em curso, para o diário.
+#[derive(Clone, Copy)]
+struct Trail<'a> {
+    store: &'a Store,
+    repo: &'a str,
+    issue: i64,
+    phase: &'a str,
+    pr: &'a str,
+    /// Commit que a revisão no PR precisa julgar.
+    sha: &'a str,
+    run: &'a usage::Run,
+}
+
+fn stage(phase: &str, role: &str, writable: bool) -> &'static str {
+    match (phase, role, writable) {
+        ("review", ..) => "review",
+        ("fix", ..) => "fix",
+        (_, "critic", _) => "critic",
+        (_, "review", _) => "local-review",
+        (_, "dev", true) => "implement",
+        _ => "planning",
+    }
+}
+
+/// `result` e os campos do parecer, conforme o formato esperado na etapa. O que
+/// o controlador recusa é `error`.
+fn judge(stage: &str, answer: &str, sha: &str) -> (String, Value) {
+    let parsed = || object(answer).ok().map(Value::Object);
+    let read = || -> Option<(Option<String>, bool, Value)> {
+        match stage {
+            "critic" | "local-review" => {
+                critique(answer, "code", 1).ok()?;
+                let (verdict, found, blocking) = usage::verdict_lines(answer)?;
+                Some((Some(verdict), false, json!({"findings": found, "blocking": blocking})))
+            }
+            "review" => {
+                let data = parsed()?;
+                let (verdict, body, blocking) = accepted_review(&data, sha).ok()?;
+                let mut extra = json!({"blocking": blocking, "sha": sha});
+                if let Some(found) = usage::findings(body) {
+                    extra["findings"] = json!(found);
+                }
+                Some((Some(verdict.into()), false, extra))
+            }
+            "fix" => {
+                let marker = answer.lines().last()?.strip_prefix("AUTOPILOT_RESULT: ")?;
+                status(&Value::Object(object(marker).ok()?))
+            }
+            "implement" => status(&parsed()?),
+            // Spec e plano são Markdown; só o escopo traz `human_decision`.
+            // Spec e plano começam por `PATH:`; o resto tem de ser um escopo válido.
+            _ if validate_document(answer, "spec", false).is_ok() => Some((None, false, json!({}))),
+            _ => Some((None, !scope_choice(answer).ok()?["human_decision"].is_null(), json!({}))),
+        }
+    };
+    match read() {
+        Some((verdict, blocked, extra)) => (usage::outcome(false, false, verdict.as_deref(), blocked), extra),
+        None => (usage::outcome(false, true, None, false), json!({})),
+    }
+}
+
+fn status(data: &Value) -> Option<(Option<String>, bool, Value)> {
+    let status = data["status"].as_str().filter(|s| matches!(*s, "ok" | "blocked"))?;
+    Some((None, status == "blocked", json!({})))
+}
+
+/// Uma linha no diário por processo disparado. Nunca muda o resultado.
+fn record(
+    trail: Trail,
+    stage: &str,
+    role: &str,
+    seconds: u64,
+    log: &Path,
+    offset: u64,
+    answer: &Res<String>,
+) {
+    let chunk = std::fs::read(log).unwrap_or_default();
+    let chunk = chunk.get(offset as usize..).unwrap_or_default();
+    let (result, extra) = match answer {
+        Ok(answer) => judge(stage, answer, trail.sha),
+        Err(stop) => (usage::outcome(stop.interrupted(), true, None, false), json!({})),
+    };
+    let label = Some(model(role)).filter(|m| !m.is_empty()).unwrap_or("default".into());
+    let mut line = json!({
+        "kind": "call", "issue": trail.issue, "phase": trail.phase, "stage": stage, "provider": "codex",
+        "model": format!("codex:{label}"), "duration_s": seconds, "result": result, "cost_usd": null,
+        "tokens": usage::codex_tokens(&String::from_utf8_lossy(chunk)), "log": log.display().to_string(),
+        "run": usage::run_value(Some(trail.run)), "counted": answer.is_ok(),
+    });
+    if let (Value::Object(line), Value::Object(extra)) = (&mut line, extra) {
+        line.extend(extra);
+    }
+    if stage == "review" {
+        line["pr"] = json!(trail.pr);
+        line["url"] = json!(trail.pr);
+    }
+    usage::append(trail.store, trail.repo, line);
+}
+
 /// Uma sessão efêmera do Codex. Só a mensagem final interessa ao fluxo. Os
 /// eventos ficam no log. `context` é o arquivo que o modelo lê no lugar do GitHub.
 fn ask(
+    trail: Trail,
     prompt: &str,
     role: &str,
     log: &Path,
@@ -52,26 +152,38 @@ fn ask(
     if let Some(file) = context {
         run = run.env("AUTOPILOT_CONTEXT_FILE", &file.display().to_string());
     }
-    let out = run
+    let run = run
         .arg("--output-last-message")
         .arg(&last)
         .arg("-")
         .env_remove("AUTOPILOT_OWNER_PID")
         .input(prompt)
         .timeout(limit)
-        .log(append(log)?, append(Path::new(&errors))?)
-        .output()?;
-    if out.timed_out {
-        return Err(Stop::new(format!("Codex excedeu {limit}s. Retome após verificar {errors}")));
+        .log(append(log)?, append(Path::new(&errors))?);
+    // O log é compartilhado pela fase: os tokens são os do trecho desta chamada.
+    let offset = std::fs::metadata(log).map_or(0, |m| m.len());
+    platform::check_cancelled()?;
+    let started = Instant::now();
+    let out = run.output();
+    let seconds = started.elapsed().as_secs();
+    let launched = !matches!(&out, Ok(o) if !o.launched());
+    let answer = out.and_then(|out| {
+        if out.timed_out {
+            return Err(Stop::new(format!("Codex excedeu {limit}s. Retome após verificar {errors}")));
+        }
+        let answer = read_text(&last)?.unwrap_or_default();
+        if !out.ok() || answer.is_empty() {
+            return Err(Stop::new(format!(
+                "Codex sem resultado (rc={}). Retome após verificar {errors}. {}",
+                out.code, out.stderr
+            )));
+        }
+        Ok(answer.trim().to_string())
+    });
+    if launched {
+        record(trail, stage(trail.phase, role, writable), role, seconds, log, offset, &answer);
     }
-    let answer = read_text(&last)?.unwrap_or_default();
-    if !out.ok() || answer.is_empty() {
-        return Err(Stop::new(format!(
-            "Codex sem resultado (rc={}). Retome após verificar {errors}. {}",
-            out.code, out.stderr
-        )));
-    }
-    Ok(answer.trim().to_string())
+    answer
 }
 
 struct TempDir(PathBuf);
@@ -167,9 +279,28 @@ fn title_slug(title: &str) -> String {
     }
 }
 
+/// Veredito, corpo e bloqueantes do parecer que o controlador aceita publicar:
+/// do commit pedido, completo e coerente.
+fn accepted_review<'a>(result: &'a Value, sha: &str) -> Res<(&'a str, &'a str, i64)> {
+    let (verdict, body) = (str_field(result, "verdict")?, str_field(result, "body")?);
+    let blocking = field(result, "blocking")?.as_i64().filter(|b| *b >= 0);
+    let complete = result["sha"] == sha
+        && matches!(verdict, "APPROVED" | "REVISE" | "REJECT")
+        && body.contains(&format!("**Veredito: {verdict}**"))
+        && body.contains("### Achados")
+        && body.contains("### O que foi conferido");
+    let Some(blocking) = blocking.filter(|b| complete && (verdict == "APPROVED") == (*b == 0)) else {
+        return Err(Stop::new("Revisão incompleta ou de outro commit."));
+    };
+    field(result, "comments")?;
+    field(result, "replies")?;
+    Ok((verdict, body, blocking))
+}
+
 /// Revisão do PR em sessão de leitura. O controlador publica o parecer e o
 /// status, e só se o SHA não mudou durante a revisão.
-fn review(repo: &str, issue: i64, round: i64, url: &str, context: &str, log: &Path) -> Res<Value> {
+fn review(trail: Trail, round: i64, context: &str, log: &Path) -> Res<Value> {
+    let Trail { repo, issue, pr: url, .. } = trail;
     let current = || -> Res<String> { Ok(str_field(&pr_info(repo, issue, url)?, "headRefOid")?.to_string()) };
     let sha = current()?;
     if sha.len() != 40 || !valid_sha(&sha) {
@@ -201,24 +332,14 @@ fn review(repo: &str, issue: i64, round: i64, url: &str, context: &str, log: &Pa
          {context}\n{diff}\n{}",
         dumps(&threads)
     );
-    let answer = ask(&prompt, "review", log, &std::env::current_dir()?, false, None)?;
+    let answer =
+        ask(Trail { sha: &sha, ..trail }, &prompt, "review", log, &std::env::current_dir()?, false, None)?;
     let result = Value::Object(object(&answer)?);
-    let (verdict, body) = (str_field(&result, "verdict")?, str_field(&result, "body")?);
-    let blocking = field(&result, "blocking")?.as_i64().filter(|b| *b >= 0);
-    let complete = result["sha"] == sha.as_str()
-        && matches!(verdict, "APPROVED" | "REVISE" | "REJECT")
-        && body.contains(&format!("**Veredito: {verdict}**"))
-        && body.contains("### Achados")
-        && body.contains("### O que foi conferido");
-    let Some(blocking) = blocking.filter(|b| complete && (verdict == "APPROVED") == (*b == 0)) else {
-        return Err(Stop::new("Revisão incompleta ou de outro commit."));
-    };
+    let (verdict, body, blocking) = accepted_review(&result, &sha)?;
     if current()? != sha {
         return Err(Stop::new("SHA alterado durante a revisão. Nenhuma aprovação publicada."));
     }
 
-    field(&result, "comments")?;
-    field(&result, "replies")?;
     let mut comments = Vec::new();
     for c in list(&result, "comments") {
         comments.push(json!({"path": field(c, "path")?, "line": field(c, "line")?,
@@ -436,15 +557,8 @@ fn fix_task(url: &str) -> Res<String> {
     ))
 }
 
-fn fix(
-    repo: &str,
-    issue: i64,
-    url: &str,
-    context: &str,
-    file: &Path,
-    cwd: &Path,
-    log: &Path,
-) -> Result<Value, Fail> {
+fn fix(trail: Trail, context: &str, file: &Path, cwd: &Path, log: &Path) -> Result<Value, Fail> {
+    let Trail { repo, issue, pr: url, .. } = trail;
     let prompt = format!(
         "{}\nAdaptação Codex: os gates de planejamento cabem ao controlador. \
          Trabalhe apenas neste worktree, sem delegar. Não faça merge ou limpeza. \
@@ -455,7 +569,7 @@ fn fix(
         file.display(),
         fix_task(url)?
     );
-    let answer = ask(&prompt, "dev", log, cwd, true, Some(file))?;
+    let answer = ask(trail, &prompt, "dev", log, cwd, true, Some(file))?;
     let marker = answer.lines().last().and_then(|l| l.strip_prefix("AUTOPILOT_RESULT: "));
     let marker =
         marker.ok_or_else(|| Stop::new(format!("Resultado ausente. Consulte {}.", log.display())))?;
@@ -489,6 +603,7 @@ pub struct Step<'a> {
     pub pr: &'a str,
     pub round: i64,
     pub attempt: &'a str,
+    pub run: &'a usage::Run,
 }
 
 /// Executa uma fase, sob a trava da issue que o controlador já segura.
@@ -527,8 +642,9 @@ pub fn run(store: &Store, step: &Step) -> Res<Value> {
         }
     };
     let context = dumps(&sorted(&details));
+    let trail = Trail { store, repo, issue, phase: step.name, pr: step.pr, sha: "", run: step.run };
     if step.name == "review" {
-        let verdict = review(repo, issue, step.round, step.pr, &context, &log)?;
+        let verdict = review(trail, step.round, &context, &log)?;
         add(&mut result, verdict);
         return Ok(result);
     }
@@ -549,13 +665,14 @@ pub fn run(store: &Store, step: &Step) -> Res<Value> {
             if head(&cwd)? != text(&pr, "headRefOid") {
                 return Err(Fail::Blocked("HEAD local difere do PR. Worktree preservado.".into()));
             }
-            return fix(repo, issue, step.pr, &context, &file, &cwd, &log);
+            return fix(trail, &context, &file, &cwd, &log);
         }
         let cwd = workspace(issue, title, None)?;
         worktree = Some(cwd.clone());
         let planning = Planning::open(store, repo, issue, step.attempt, &cwd, &context)?;
         folder = Some(planning.folder.clone());
-        let model = |prompt: &str, role: &str, writable: bool| ask(prompt, role, &log, &cwd, writable, None);
+        let model =
+            |prompt: &str, role: &str, writable: bool| ask(trail, prompt, role, &log, &cwd, writable, None);
         let docs = planning.prepare(&model, &mut critic)?;
         let url = Delivery { cwd: &cwd, planning: &planning, docs: &docs, ask: &model }.deliver(issue)?;
         same_commit(repo, issue, &url, &cwd, "PR e worktree divergem após a publicação.")?;
@@ -592,6 +709,32 @@ pub fn blocking(result: &Value) -> Res<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_answers_are_errors() {
+        let sha = "a".repeat(40);
+        let body = "**Veredito: APPROVED**\n### Achados\n1. x\n### O que foi conferido\ny";
+        let review = |sha: &str, body: &str, blocking: i64| {
+            json!({"sha": sha, "verdict": "APPROVED", "blocking": blocking, "body": body, "comments": [], "replies": []})
+                .to_string()
+        };
+        assert_eq!(judge("review", &review(&sha, body, 0), &sha).0, "APPROVED");
+        let refused = [
+            ("review", review(&"b".repeat(40), body, 0)),
+            ("review", review(&sha, "### Achados\n1. x", 0)),
+            ("review", review(&sha, body, 1)),
+            ("critic", "VERDICT: APPROVED\n- A: x.".into()),
+            ("local-review", "VERDICT: REVISE\n- (nota) B: y.".into()),
+            ("planning", r#"{"path": "huge", "approach": "a", "human_decision": null}"#.into()),
+            ("planning", "sem escopo".into()),
+        ];
+        for (stage, answer) in refused {
+            assert_eq!(judge(stage, &answer, &sha), ("error".into(), json!({})), "{stage}: {answer}");
+        }
+        let scope = r#"{"path": "bounded", "approach": "a", "human_decision": null}"#;
+        assert_eq!(judge("planning", scope, "").0, "ok");
+        assert_eq!(judge("planning", "PATH: bounded\n# spec", "").0, "ok");
+    }
 
     #[test]
     fn slug_follows_the_orchestrator_rule() {

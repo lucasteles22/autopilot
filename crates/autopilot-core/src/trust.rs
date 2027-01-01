@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::json::{int, list, text};
-use crate::{github, proc, Res, Stop};
+use crate::{github, proc, usage, Res, Stop};
 
 /// Label com que um mantenedor aprova a issue de quem não tem escrita.
 pub const LABEL: &str = "autopilot-approved";
@@ -25,6 +25,8 @@ pub enum Verdict {
 #[derive(Default)]
 pub struct Trust {
     writers: RefCell<HashMap<String, bool>>,
+    /// Segundos por consulta de permissão; `None` no fluxo principal.
+    timeout: Option<u64>,
 }
 
 impl Trust {
@@ -36,7 +38,11 @@ impl Trust {
             return Ok(known);
         }
         let path = format!("repos/{{owner}}/{{repo}}/collaborators/{login}/permission");
-        let out = proc::gh().args(["api", &path]).output()?;
+        let mut query = proc::gh().args(["api", &path]);
+        if let Some(seconds) = self.timeout {
+            query = query.timeout(seconds);
+        }
+        let out = query.output()?;
         let writes = permission(out.ok(), &out.stdout, &out.stderr)
             .map_err(|e| Stop::new(format!("Permissão de {login} não confirmada: {e}")))?;
         self.writers.borrow_mut().insert(login.to_string(), writes);
@@ -123,6 +129,19 @@ pub fn pr_context(url: &str) -> Res<Value> {
         "reviews": read(format!("{repo}/pulls/{number}/reviews"))?,
         "comments": read(format!("{repo}/issues/{number}/comments"))?,
     }))
+}
+
+/// A última review de `repo#number` que passa em `wanted` e é de quem tem
+/// escrita, o mesmo filtro de `pr_context`. Só o diário a usa: tem tempo máximo.
+pub fn latest_review(repo: &str, number: u64, wanted: impl Fn(&Value) -> bool) -> Res<Option<Value>> {
+    let path = format!("repos/{repo}/pulls/{number}/reviews");
+    let seconds = usage::gh_timeout();
+    let query = proc::gh().args(["api", &path, "--paginate"]).timeout(seconds);
+    let mut items = pages(&query.read()?)?;
+    // Filtra antes: só consulta a permissão de quem importa.
+    items.retain(|item| wanted(item));
+    let trust = Trust { timeout: Some(seconds), ..Default::default() };
+    Ok(trust.written_by_writers(&items, "user")?.pop())
 }
 
 /// Como aprovar, para mensagens de erro.

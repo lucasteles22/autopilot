@@ -4,16 +4,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::ci::{self, env_u64};
-use crate::json::{dumps, int, list, num, stream, text};
+use crate::json::{dumps, flat, int, list, num, stream, text};
 use crate::lock::PhaseLock;
 use crate::state::{home, Store};
-use crate::{assets, github, mem, merge, platform, proc, trust, Res, Stop};
+use crate::{assets, github, mem, merge, platform, proc, trust, usage, Res, Stop};
 
 const USAGE: &str =
     "uso: autopilot phase <issue> deliver  |  autopilot phase <issue> fix [pr]  |  autopilot phase <issue> review <pr> <rodada>";
@@ -62,6 +62,18 @@ struct Phase<'a> {
     model: String,
     top: PathBuf,
     log: PathBuf,
+    store: &'a Store,
+    run: Option<&'a usage::Run>,
+}
+
+/// O que a linha do diário precisa e só se sabe antes de disparar o modelo.
+struct Call {
+    repo: Option<String>,
+    seconds: u64,
+    /// Código de saída; `None` se o cancelamento chegou antes.
+    code: Option<i32>,
+    /// Só na revisão: URL do PR, SHA e ids das reviews já publicadas.
+    target: Option<(String, String, Vec<Value>)>,
 }
 
 /// O PR sob revisão.
@@ -72,7 +84,7 @@ struct Target {
 }
 
 /// Executa a fase e devolve a linha de resultado, com `status` ok ou blocked.
-pub fn run(issue: &str, name: &str, pr: &str, round: &str) -> Res<Value> {
+pub fn run(issue: &str, name: &str, pr: &str, round: &str, run: Option<&usage::Run>) -> Res<Value> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let url =
         |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b":/._-".contains(&b));
@@ -103,7 +115,7 @@ pub fn run(issue: &str, name: &str, pr: &str, round: &str) -> Res<Value> {
     };
     let review = env("AUTOPILOT_REVIEW_MODEL", "opus");
     let model = if name == "review" { review } else { env("AUTOPILOT_DEV_MODEL", "sonnet") };
-    let phase = Phase { issue, name, pr, round, model, top, log };
+    let phase = Phase { issue, name, pr, round, model, top, log, store: &store, run };
     match phase.execute() {
         Ok(line) => Ok(line),
         Err(Halt::Stop(stop)) => Err(stop),
@@ -196,9 +208,9 @@ impl Phase<'_> {
         }
     }
 
-    /// Grava o contexto filtrado ao lado do log e devolve o caminho. `checks`
-    /// só existe na fase `fix`.
-    fn write_context(&self, issue: &Value, pr: Option<&str>, checks: Option<Value>) -> Res<PathBuf> {
+    /// Grava o contexto filtrado ao lado do log e devolve o caminho e o PR.
+    /// `checks` só existe na fase `fix`.
+    fn write_context(&self, issue: &Value, pr: Option<&str>, checks: Option<Value>) -> Res<(PathBuf, Value)> {
         let pr = match pr {
             Some(url) => trust::pr_context(url).map_err(|e| self.unread(e))?,
             None => Value::Null,
@@ -209,11 +221,10 @@ impl Phase<'_> {
             context["ci"] = checks;
         }
         fs::write(&path, dumps(&context))?;
-        Ok(path)
+        Ok((path, context["pr"].take()))
     }
 
     fn execute(&self) -> Result<Value, Halt> {
-        let zero = json!(0);
         let review = self.name == "review";
         let agents = if review { None } else { Some(self.critic_agent()?) };
         // A rubrica é conferida antes de consultar o GitHub.
@@ -222,18 +233,21 @@ impl Phase<'_> {
         }
         let issue = self.issue_context()?;
         let mut sha = String::new();
+        let mut target_seen = None;
         let (prompt, context) = match self.name {
-            "deliver" => (format!("/orchestrator {}", self.issue), self.write_context(&issue, None, None)?),
+            "deliver" => (format!("/orchestrator {}", self.issue), self.write_context(&issue, None, None)?.0),
             "fix" => {
                 let url = if self.pr.is_empty() { self.open_pr()? } else { self.pr.to_string() };
                 let repo = github::origin_repo().unwrap_or_default();
                 let checks = ci::evidence(&repo, &url)?;
-                let context = self.write_context(&issue, Some(&url), Some(checks))?;
+                let (context, _) = self.write_context(&issue, Some(&url), Some(checks))?;
                 (format!("/orchestrator {} --address-review", self.issue), context)
             }
             _ => {
                 let target = self.review_target()?;
-                let context = self.write_context(&issue, Some(&target.url), None)?;
+                let (context, pr) = self.write_context(&issue, Some(&target.url), None)?;
+                let known = list(&pr, "reviews").iter().map(|r| r["id"].clone()).collect();
+                target_seen = Some((target.url.clone(), target.sha.clone(), known));
                 let prompt = self.review_prompt(&target, &issue, &context);
                 sha = target.sha;
                 (prompt, context)
@@ -260,18 +274,34 @@ impl Phase<'_> {
         } else {
             env_u64("AUTOPILOT_PHASE_TIMEOUT", 10800)
         };
+        // Antes do modelo: depois do cancelamento nenhum subprocesso novo roda.
+        let repo = github::origin_repo();
         let sampler = Sampler::start(&self.log);
         // O teto de 600s do CLI para tarefas em segundo plano cortava a fase no
         // meio de uma crítica. Quem limita o tempo é `limit`.
-        let out = run
+        let run = run
             .env("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0")
             .env("AUTOPILOT_CONTEXT_FILE", &context.display().to_string())
             .timeout(limit)
-            .log(File::create(&self.log)?, File::create(beside(&self.log, ".err"))?)
-            .output();
+            .log(File::create(&self.log)?, File::create(beside(&self.log, ".err"))?);
+        platform::check_cancelled()?;
+        let started = Instant::now();
+        let out = run.output();
         drop(sampler);
-        let code = out?.code;
+        let seconds = started.elapsed().as_secs();
+        let launched = !matches!(&out, Ok(o) if !o.launched());
+        let code = out.as_ref().ok().map(|o| o.code);
+        let line = out.map_err(Halt::from).and_then(|out| self.settle(out.code, limit, &sha));
+        if launched {
+            self.record(Call { repo, seconds, code, target: target_seen }, &line);
+        }
+        line
+    }
 
+    /// A linha da fase, a partir do que o modelo deixou no log.
+    fn settle(&self, code: i32, limit: u64, sha: &str) -> Result<Value, Halt> {
+        let zero = json!(0);
+        let review = self.name == "review";
         let log = self.log_name();
         let raw = read_log(&self.log);
         let events = stream(&raw);
@@ -315,10 +345,50 @@ impl Phase<'_> {
         }
         let marker: Value = serde_json::from_str(marker).unwrap_or(Value::Null);
         if review {
-            self.review_line(&marker, &sha, &cost)
+            self.review_line(&marker, sha, &cost)
         } else {
             self.work_line(&marker, &raw, &cost)
         }
+    }
+
+    /// Uma linha no diário por processo disparado. Nunca muda o resultado.
+    fn record(&self, call: Call, line: &Result<Value, Halt>) {
+        let Some(repo) = call.repo else { return };
+        let raw = read_log(&self.log);
+        let (cost, tokens) = usage::claude_totals(&usage::events(&raw));
+        let answered = stream(&raw).is_some_and(|events| {
+            let result = events.iter().rev().find(|e| e["type"] == "result");
+            result.is_some_and(|r| {
+                !matches!(&r["result"], Value::Null | Value::Bool(false)) && r["result"] != ""
+            })
+        });
+        let (interrupted, stopped, blocked, verdict) = match line {
+            Ok(line) => (false, false, line["status"] == "blocked", line["verdict"].as_str()),
+            Err(Halt::Stop(stop)) => (stop.interrupted(), true, false, None),
+            Err(_) => (false, false, true, None),
+        };
+        let failed = stopped || call.code != Some(0) || !answered;
+        let mut record = json!({
+            "kind": "call", "issue": self.number(), "phase": self.name, "stage": self.name,
+            "provider": "claude", "model": self.model, "duration_s": call.seconds,
+            "result": usage::outcome(interrupted, failed, verdict, blocked), "cost_usd": cost,
+            "tokens": tokens, "log": self.log_name(), "run": usage::run_value(self.run), "counted": !stopped,
+        });
+        if self.name != "review" {
+            record["subagents"] = usage::subagents(&raw);
+        }
+        if let Some((url, sha, known)) = call.target {
+            record["pr"] = json!(url);
+            record["url"] = json!(url);
+            record["sha"] = json!(sha);
+            if let (Ok(line), Some(_)) = (line, verdict) {
+                record["blocking"] = line["blocking"].clone();
+                if let Some(found) = published_findings(&repo, &url, &sha, &known) {
+                    record["findings"] = json!(found);
+                }
+            }
+        }
+        usage::append(self.store, &repo, record);
     }
 
     fn critic_agent(&self) -> Result<String, Halt> {
@@ -551,6 +621,14 @@ impl Phase<'_> {
     }
 }
 
+/// Achados da review que o revisor acabou de publicar; qualquer falha é `None`.
+fn published_findings(repo: &str, url: &str, sha: &str, known: &[Value]) -> Option<Vec<String>> {
+    let number = url.rsplit('/').next()?.parse().ok()?;
+    let found = |r: &Value| usage::findings(text(r, "body"));
+    let new = |r: &Value| !known.contains(&r["id"]) && r["commit_id"] == sha && found(r).is_some();
+    found(&trust::latest_review(repo, number, new).ok()??)
+}
+
 /// Diretório de configuração do Claude Code.
 pub fn config_dir() -> PathBuf {
     let set = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty());
@@ -592,10 +670,6 @@ fn evidence(raw: &str, events: &Option<Vec<Value>>) -> Option<String> {
 pub fn critic_rounds(raw: &str) -> Value {
     let Some(events) = stream(raw) else { return json!([]) };
     let content = |event: &Value| list(&event["message"], "content").to_vec();
-    let flat = |v: &Value| match v {
-        Value::Array(parts) => parts.iter().map(|p| text(p, "text")).collect::<String>(),
-        other => other.as_str().unwrap_or("").to_string(),
-    };
     let mut answers: Vec<(Value, String)> = events
         .iter()
         .filter(|e| e["type"] == "system" && e["subtype"] == "task_notification")
@@ -674,7 +748,7 @@ pub fn cli(args: &[String]) -> Res<i32> {
         "--top-mem" => print!("{}", mem::top()),
         "--mem-peak" => println!("{}", mem::peak(arg(1))?),
         _ => {
-            let line = run(arg(0), arg(1), arg(2), arg(3))?;
+            let line = run(arg(0), arg(1), arg(2), arg(3), None)?;
             println!("{line}");
             return Ok(if line["status"] == "ok" { 0 } else { 2 });
         }
